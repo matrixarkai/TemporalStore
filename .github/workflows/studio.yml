@@ -18,7 +18,7 @@ jobs:
   test:
     name: Studio server and console tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -41,8 +41,17 @@ jobs:
         run: |
           cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
           cargo build --locked -p ts-chunk-node
+      - name: Build MatrixObject
+        run: |
+          # The revision the engine's own MatrixObject dependency is pinned to.
+          cargo install --git https://github.com/matrixarkai/MatrixObject --rev b15f67cf9198e50587d3ef67828292e719e29217 \
+            --debug --features metadata-consensus --root "$RUNNER_TEMP/matrixobject" matrixobjectstore-rs \
+            --bin metaserver --bin chunkserver --bin object_server --example star_catalog
+          cp "$RUNNER_TEMP"/matrixobject/bin/{chunkserver,object_server,star_catalog} target/debug/
+          cp "$RUNNER_TEMP"/matrixobject/bin/metaserver target/debug/
+          install -m 755 distributed-services/matrixobject/matrixobject_cluster target/debug/
       - name: Three metaservers survive losing their leader
         working-directory: distributed-services
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
-            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions
+            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject

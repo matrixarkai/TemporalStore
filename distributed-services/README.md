@@ -165,7 +165,18 @@ target installs a copy, the map in the first group changes, and the source drops
 was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
 chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
 
-### DataA `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+### MatrixObject
+
+The **MatrixObject cluster** block runs MatrixObject as it is, with its own three metadata servers, three
+chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
+same graph as the metaserver but does not use it; [the readiness page](docs/metaserver-readiness.md) says
+what moving its metadata there would take. Stored objects stay readable when one chunk server is
+lost, but in this setup new writes are then refused (`root placement could not satisfy replica
+count`); the cause has not been established.
+
+### Data
+
+A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
 refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
 is recorded with the graph; the engine does not enforce it yet.

@@ -297,5 +297,19 @@
  "requires": ["metadata"],
  "note": "Objects cut into chunks, placed by group.",
  "keys": "hash-slot",
- "settings": {"on-node-down": "rebuild"}}
+ "settings": {"on-node-down": "rebuild"}},
+{"schema": 3,
+ "block": "matrixobject-cluster",
+ "title": "MatrixObject cluster",
+ "kind": "service",
+ "provides": ["object"],
+ "license": "Apache-2.0",
+ "note": "MatrixObject with its own three metadata servers, three chunk servers and S3 gateway.",
+ "run": {
+   "binary": "matrixobject_cluster",
+   "port": 19400,
+   "protocol": "http",
+   "health": "/healthz",
+   "env": {"TS_MO_HOST": "{host}", "TS_MO_PORT": "{port}", "TS_MO_DIR": "{dir}"}},
+ "traits": {"tenancy": "none"}}
 ]
