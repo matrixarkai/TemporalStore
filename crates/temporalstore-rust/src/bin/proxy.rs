@@ -90,6 +90,16 @@ fn main() {
         info!(%grpc_addr, "temporalstore proxy gRPC listening");
     }
     let _heartbeat_loop = proxy.start_heartbeat_loop();
+    // The addresses of a replicated metaserver. The gRPC target is not covered by this.
+    let meta_endpoints: Vec<String> = std::env::var("TS_META_HTTP_ENDPOINTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|endpoint| endpoint.trim().to_owned())
+        .filter(|endpoint| !endpoint.is_empty())
+        .collect();
+    if meta_endpoints.len() > 1 {
+        let _meta_leader_loop = proxy.start_meta_leader_follow_loop(meta_endpoints);
+    }
     info!(%addr, "temporalstore proxy listening");
     serve(&addr, move |request| proxy.handle(request)).expect("proxy failed");
 }

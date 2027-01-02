@@ -342,6 +342,49 @@ impl MetaRaftCluster {
         }
     }
 
+    pub fn documents(&self) -> crate::meta::DocumentsResponse {
+        self.read_meta().map_or_else(
+            |status| crate::meta::DocumentsResponse { status, documents: Default::default(), partition: Default::default() },
+            |meta| meta.documents(),
+        )
+    }
+
+    pub fn put_document(&self, request: crate::meta::PutDocumentRequest) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::PutDocument(request)),
+        }
+    }
+
+    /// The state a target group installs to take over these namespaces.
+    pub fn namespace_move_slice(
+        &self,
+        request: crate::meta::NamespaceMoveRequest,
+    ) -> crate::meta::NamespaceMoveSliceResponse {
+        match self.export_meta_snapshot() {
+            Ok(snapshot) => SingleNodeMeta::slice_for_move(snapshot, &request),
+            Err(err) => crate::meta::NamespaceMoveSliceResponse {
+                status: Status::error("raft_error", err.to_string()),
+                snapshot: None,
+                servers: Vec::new(),
+            },
+        }
+    }
+
+    pub fn release_namespaces(
+        &self,
+        request: crate::meta::ReleaseNamespacesRequest,
+    ) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::ReleaseNamespaces(request)),
+        }
+    }
+
+    pub fn set_document_partition(&self, request: crate::meta::SetDocumentPartitionRequest) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::SetDocumentPartition(request)),
+        }
+    }
+
     pub fn topology_events(
         &self,
         request: crate::meta::TopologyEventsRequest,
@@ -581,6 +624,36 @@ impl MetaRaftCluster {
             by_node.entry(node).or_insert(address);
         }
         (candidates, by_node)
+    }
+
+    /// Moves off data nodes gone for `gone_after_ms`, and the addresses of those nodes.
+    pub fn plan_raft_dead_replacements(
+        &self,
+        gone_after_ms: u64,
+        options: crate::meta::AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
+        let mut gone = BTreeMap::new();
+        let Ok(meta) = self.read_meta() else {
+            return (Vec::new(), gone);
+        };
+        if meta.is_meta_change_muted() {
+            return (Vec::new(), gone);
+        }
+        let plans = meta.plan_raft_dead_replacements(
+            gone_after_ms, current_time_ms(), options, projected_replicas,
+        );
+        if plans.is_empty() {
+            return (Vec::new(), gone);
+        }
+        let targets = meta.rebalance_server_addresses();
+        let servers = meta.list_servers().servers;
+        let candidates = plans.into_iter().filter_map(|plan| {
+            let dead = servers.iter().find(|server| Some(&server.server_addr) == plan.from_server.as_ref())?;
+            gone.insert(dead.node_id, dead.server_addr.clone());
+            targets.get(&plan.to_server).copied().map(|target| (plan, target))
+        }).collect();
+        (candidates, gone)
     }
 
     pub fn list_proxies(&self) -> ListProxiesResponse {
