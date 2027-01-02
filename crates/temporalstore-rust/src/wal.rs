@@ -3264,7 +3264,11 @@ impl LocalWriteAheadLogStore {
         while st.durable_seq < required_sequence {
             let (guard, timeout) = coordinator
                 .wake
-                .wait_timeout(st, std::time::Duration::from_millis(20))
+                // Failed flushes can wake us every tick. Keep one retry budget
+                // across notifications that do not cover this sequence.
+                .wait_timeout_while(st, std::time::Duration::from_millis(20), |state| {
+                    state.durable_seq < required_sequence
+                })
                 .expect("wal shard sync coordinator poisoned");
             st = guard;
             if timeout.timed_out() && st.durable_seq < required_sequence && !st.inflight {
@@ -19115,6 +19119,41 @@ mod selected_flush_tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].1.sequence, 1);
         }
+    }
+
+    #[test]
+    fn stream_commit_retries_despite_unrelated_wakeups() {
+        use std::time::{Duration, Instant};
+
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.disable_background_flush_for_test();
+        store.append_with_sync(1, command(1), false).unwrap();
+        let writer = store.shard_writer(1);
+        let coordinator = writer.coordinator.clone();
+        coordinator.state.lock().unwrap().inflight = true;
+        let caller = store.clone();
+        let waiter = std::thread::spawn(move || caller.stream_commit(&writer, 1, 1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coordinator.pending.load(AtomicOrdering::Acquire) == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Let the caller see an owner, then simulate a failed flush and
+        // continuing notifications with no background writer to help.
+        std::thread::sleep(Duration::from_millis(10));
+        coordinator.state.lock().unwrap().inflight = false;
+        let until = Instant::now() + Duration::from_secs(1);
+        while !waiter.is_finished() && Instant::now() < until {
+            coordinator.wake.notify_all();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let completed_during_notifications = waiter.is_finished();
+        waiter.join().unwrap().unwrap();
+        assert!(completed_during_notifications);
+        assert!(coordinator.state.lock().unwrap().durable_seq >= 1);
     }
 
     #[test]
