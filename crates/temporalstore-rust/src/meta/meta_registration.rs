@@ -66,6 +66,11 @@ impl SingleNodeMeta {
     pub(super) fn apply_register_server(&self, request: RegisterServerRequest) -> AckResponse {
         let mut state = self.write_topology_state();
         self.counters.server_register_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(endpoints) = state.moved_servers.get(&request.server_addr) {
+            return AckResponse {
+                status: Status::error(MOVED_STATUS, endpoints.clone()),
+            };
+        }
         if let Some(existing) = state.servers.get(&request.server_addr) {
             let now = now_ms();
             if existing.state == MetaEntityState::Frozen && existing.freeze_cooldown_until_ms > now
@@ -303,6 +308,15 @@ impl SingleNodeMeta {
         let mut state = self.inner.write().expect("meta lock poisoned");
         self.counters.server_heartbeat_total.fetch_add(1, Ordering::Relaxed);
         let topology_version = state.topology_version;
+        if let Some(endpoints) = state.moved_servers.get(&request.server_addr) {
+            return Ok(ServerHeartbeatResponse {
+                status: Status::error(MOVED_STATUS, endpoints.clone()),
+                forbid_auto_register: true,
+                topology_version,
+                server_state: "moved".to_string(),
+                cache_budgets: Vec::new(),
+            });
+        }
         let Some(server) = state.servers.get_mut(&request.server_addr) else {
             return Ok(ServerHeartbeatResponse {
                 status: Status::error("not_found", "server not found"),

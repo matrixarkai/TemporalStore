@@ -3831,6 +3831,7 @@ message MfMetaSnapshot {
   map<uint64, MfTablePlacementUnits> table_placement_units = 19;
   map<string, MfStoredDocument> documents = 20;
   MfDocumentPartition document_partition = 21;
+  map<string, string> moved_servers = 22;
 }
 
 message MfDocumentPartition {
@@ -3848,6 +3849,16 @@ message MfSetDocumentPartitionRequest {
 
 message MfMetaMutationSetDocumentPartition {
   MfSetDocumentPartitionRequest f0 = 1;
+}
+
+message MfReleaseNamespacesRequest {
+  repeated string namespaces = 1;
+  repeated string servers = 2;
+  repeated string endpoints = 3;
+}
+
+message MfMetaMutationReleaseNamespaces {
+  MfReleaseNamespacesRequest f0 = 1;
 }
 
 message MfStoredDocument {
@@ -4073,6 +4084,7 @@ message MfMetaMutation {
     MfMetaMutationInstallSnapshot install_snapshot = 31;
     MfMetaMutationPutDocument put_document = 32;
     MfMetaMutationSetDocumentPartition set_document_partition = 33;
+    MfMetaMutationReleaseNamespaces release_namespaces = 34;
   }
 }
 

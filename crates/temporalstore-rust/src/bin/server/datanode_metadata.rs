@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 use temporalstore_rust::client::{ClientOptions, TemporalStoreClient};
 
 #[derive(Clone)]
@@ -11,7 +12,8 @@ enum DatanodeMetadata {
         target: String,
     },
     Http {
-        endpoints: Arc<[String]>,
+        /// Replaced when a metaserver says this node moved to another group.
+        endpoints: Arc<RwLock<Vec<String>>>,
         preferred: Arc<AtomicUsize>,
     },
 }
@@ -64,12 +66,42 @@ impl DatanodeMetadata {
             }
         }
         Self::Http {
-            endpoints: endpoints.into(),
+            endpoints: Arc::new(RwLock::new(endpoints)),
             preferred: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    /// Send to the group this node belongs to, following it if it has moved.
     fn http_request<Req: Serialize, Res: serde::de::DeserializeOwned>(
+        endpoints: &RwLock<Vec<String>>,
+        preferred: &AtomicUsize,
+        path: &str,
+        request: &Req,
+        status: impl Fn(&Res) -> &Status,
+    ) -> Result<Res, String> {
+        let current = endpoints.read().expect("metadata endpoints lock poisoned").clone();
+        let reply = Self::group_request(&current, preferred, path, request, &status)?;
+        let moved = status(&reply);
+        if moved.code != temporalstore_rust::meta::MOVED_STATUS {
+            return Ok(reply);
+        }
+        let next: Vec<String> = moved
+            .message
+            .split(',')
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if next.is_empty() || next == current {
+            return Ok(reply);
+        }
+        tracing::info!(endpoints = %next.join(","), "this node moved to another metadata group");
+        preferred.store(0, Ordering::Relaxed);
+        *endpoints.write().expect("metadata endpoints lock poisoned") = next.clone();
+        Self::group_request(&next, preferred, path, request, &status)
+    }
+
+    fn group_request<Req: Serialize, Res: serde::de::DeserializeOwned>(
         endpoints: &[String],
         preferred: &AtomicUsize,
         path: &str,
@@ -124,13 +156,15 @@ impl DatanodeMetadata {
         last
     }
 
-    fn address(&self) -> &str {
+    fn address(&self) -> String {
         match self {
-            Self::Grpc { target, .. } => target,
+            Self::Grpc { target, .. } => target.clone(),
             Self::Http {
                 endpoints,
                 preferred,
-            } => &endpoints[preferred.load(Ordering::Relaxed)],
+            } => endpoints.read().expect("metadata endpoints lock poisoned")
+                [preferred.load(Ordering::Relaxed)]
+            .clone(),
         }
     }
 

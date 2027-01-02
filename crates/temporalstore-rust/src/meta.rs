@@ -42,6 +42,10 @@ mod partitioning;
 #[path = "meta/meta_lifecycle.rs"]
 mod lifecycle;
 mod snapshot_ops;
+mod namespace_move;
+pub use self::namespace_move::{
+    NamespaceMoveRequest, NamespaceMoveSliceResponse, ReleaseNamespacesRequest, MOVED_STATUS,
+};
 mod node_reports;
 mod state_setters;
 #[path = "meta/meta_registration.rs"]
@@ -1469,7 +1473,11 @@ impl MetaMutation {
     /// two backends have to agree on what the mute means rather than each
     /// inventing an answer.
     pub(crate) fn allowed_while_muted(&self) -> bool {
-        matches!(self, Self::SetMetaChangeMuted(_) | Self::PurgeMeta(_))
+        // A release is the last step of a move, which mutes the group throughout.
+        matches!(
+            self,
+            Self::SetMetaChangeMuted(_) | Self::PurgeMeta(_) | Self::ReleaseNamespaces(_)
+        )
     }
 }
 
@@ -1517,6 +1525,8 @@ pub enum MetaMutation {
     PutDocument(PutDocumentRequest),
     /// Change which document names this group holds.
     SetDocumentPartition(SetDocumentPartitionRequest),
+    /// Let go of namespaces another metadata group has taken over.
+    ReleaseNamespaces(ReleaseNamespacesRequest),
     /// Pin one shard to a location, or release it with an empty one.
     SetShardPreferredLocation(ShardPinRequest),
     /// Mute or resume metadata change. Recorded like any other mutation so it
@@ -2005,6 +2015,8 @@ pub(crate) struct MetaState {
     reserved_names: ReservedNames,
     documents: BTreeMap<String, StoredDocument>,
     document_partition: DocumentPartition,
+    /// Data nodes that belong to another group now, with its addresses.
+    moved_servers: BTreeMap<String, String>,
     /// When each frozen table was frozen, keyed `table:<namespace.table>`.
     /// Servers and proxies carry `frozen_since_ms` on the resource itself;
     /// tables do not, and adding a field there would touch every
@@ -2065,6 +2077,9 @@ pub struct MetaSnapshot {
     pub documents: BTreeMap<String, StoredDocument>,
     #[serde(default, skip_serializing_if = "DocumentPartition::is_default")]
     pub document_partition: DocumentPartition,
+    /// Data nodes released to another group, with that group's addresses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub moved_servers: BTreeMap<String, String>,
     /// The table identity for each shard known to use data Raft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data_raft_shards: BTreeMap<ShardId, u64>,
@@ -2201,6 +2216,11 @@ impl SingleNodeMeta {
     fn apply_register(&self, request: RegisterShardRequest) -> RegisterShardResponse {
         let mut state = self.write_topology_state();
         self.counters.register_shard_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(endpoints) = state.moved_servers.get(&request.server_addr) {
+            return RegisterShardResponse {
+                status: Status::error(MOVED_STATUS, endpoints.clone()),
+            };
+        }
         let latest_snapshot = state
             .shards
             .get(&request.shard_id)
@@ -2874,6 +2894,7 @@ impl SingleNodeMeta {
             }
             MetaMutation::PutDocument(request) => self.apply_put_document(request).status,
             MetaMutation::SetDocumentPartition(request) => self.apply_set_document_partition(request).status,
+            MetaMutation::ReleaseNamespaces(request) => self.apply_release_namespaces(request).status,
             MetaMutation::SetReservedNames(reserved) => {
                 self.apply_set_reserved_names(reserved).status
             }

@@ -355,6 +355,30 @@ impl MetaRaftCluster {
         }
     }
 
+    /// The state a target group installs to take over these namespaces.
+    pub fn namespace_move_slice(
+        &self,
+        request: crate::meta::NamespaceMoveRequest,
+    ) -> crate::meta::NamespaceMoveSliceResponse {
+        match self.export_meta_snapshot() {
+            Ok(snapshot) => SingleNodeMeta::slice_for_move(snapshot, &request),
+            Err(err) => crate::meta::NamespaceMoveSliceResponse {
+                status: Status::error("raft_error", err.to_string()),
+                snapshot: None,
+                servers: Vec::new(),
+            },
+        }
+    }
+
+    pub fn release_namespaces(
+        &self,
+        request: crate::meta::ReleaseNamespacesRequest,
+    ) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::ReleaseNamespaces(request)),
+        }
+    }
+
     pub fn set_document_partition(&self, request: crate::meta::SetDocumentPartitionRequest) -> AckResponse {
         AckResponse {
             status: self.mutation_status(MetaMutation::SetDocumentPartition(request)),
