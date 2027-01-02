@@ -134,45 +134,35 @@ RAFT_TOKEN=... TS_BIN=target/debug bash launch-a.sh
 Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
 
 ```json
-{"block": "valkey", "title": "Valkey", "kind": "external", "provides": "redis",
- "image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379,
- "health": "tcp", "license": "BSD-3-Clause", "runnable": true}
+{"schema": 3, "block": "valkey", "title": "Valkey", "kind": "service", "provides": ["redis"],
+ "license": "BSD-3-Clause",
+ "run": {"image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379, "health": "tcp"}}
 ```
 
-| Field | Meaning |
+| Line | Meaning |
 |---|---|
-| `kind` | `external` is a container, `process` a binary under `TS_BIN`, `option` only settings |
+| `kind` | `service` runs on its own: `run.image` is a container, `run.binary` a binary under `TS_BIN`. `module` is part of the process that uses it |
 | `provides`, `requires`, `accepts` | Port types; a wire joins a block to one that provides what it requires or accepts |
-| `env` | Variables of the block itself |
 | `gives` | Variables added to each block that uses this one |
-| `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
-| `min_members`, `max_instances` | Limits on the graph |
-| `quorum` | Its members need a majority, so they are spread across zones |
-| `args` | Arguments for the binary or image |
 | `binds` | The variables this block wants a provider's `{host}` and `{port}` in |
-| `settings` | What a graph may change: variable or argument, with units, choices and secrets |
-| `x-...`, `labels`, `version` | Your own data; Studio never acts on it |
+| `settings` | What a graph may change, by name: variable or argument, with units, choices and secrets |
+| `run` | `binary` or `image`, `port`, `container_port`, `health`, `metrics`, `env`, `args`, `protocol`, `routes`, `events`. A module has none |
+| `limits` | `min_members`, `max_instances`, and `quorum`: members need a majority, so they are spread across zones |
+| `traits` | `tenancy`, `guarantees`, `labels`: shown, not enforced |
+| `planned` | `true` draws a block that could start as planned only |
+| `x-...`, `version` | Your own data; Studio never acts on it |
 
+Files in the earlier flat format (`schema` 1 or 2, or none) still load. `server/src/schema.rs` turns
+every version into one internal form, which is all the rest of Studio reads.
 Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
 
 The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them only on trusted machines on a private network.
 
-A block can also say what it offers to the blocks around it. These fields are shown on the canvas.
-Studio checks their shape and does not enforce them.
-
-| Field | Says |
-|---|---|
-| `protocol` | `http`, `grpc`, `resp`, `kafka` or `tcp` |
-| `routes` | Calls it answers: `name`, `method`, `path`, optional `about` |
-| `events` | Events it emits: `name`, optional `about` |
-| `tenancy` | `none`, `namespace` or `tenant` |
-| `guarantees` | `durability`: `none`, `disk`, `replicated`. `ordering`: `none`, `per-key`, `per-partition` |
-
-A manifest may declare `settings` that a graph node changes, and a node may set `count`; see
+A node on the graph may change a block's `settings` and set `count`; see
 [how blocks and graphs are configured](docs/config-design.md).
 
-[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A `process`
-block's binary must be in `$TS_BIN` when `launch.sh` runs, so a container (`external`) is the usual
+[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A binary named in `run.binary`
+must be in `$TS_BIN` when `launch.sh` runs, so a container (`run.image`) is the usual
 way to add your own service. A container reaches nothing else on the host's loopback address.
 
 

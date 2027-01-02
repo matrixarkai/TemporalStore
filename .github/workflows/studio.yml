@@ -1,0 +1,39 @@
+name: Studio
+
+on:
+  pull_request:
+    paths:
+      - 'distributed-services/**'
+      - '.github/workflows/studio.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'distributed-services/**'
+      - '.github/workflows/studio.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Studio server and console tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - name: Install build dependencies
+        run: |
+          # `raft-proto`'s build script runs prost-build, which shells out to `protoc`
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+      - name: Server unit tests
+        run: cargo test --locked -p tsstudio-server
+      - name: Build the server and the runtime
+        run: cargo build --release --locked -p temporal-service-local -p tsstudio-server
+      - name: Platform and graph tests against the server
+        working-directory: distributed-services
+        run: |
+          TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" \
+            python3 -m unittest -v test_platform test_developer test_tenancy test_graph_deploy

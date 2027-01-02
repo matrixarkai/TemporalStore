@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Block manifests: what a module is, what it connects to and how it is started. The built-in
 //! ones are in blocks.json; an operator adds others as files in the TSSTUDIO_BLOCKS directory.
+//! schema.rs turns every version of the format into the one form checked and used here.
 //! Manifest text ends up in a shell script, so every field has a narrow alphabet.
+use crate::schema;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,7 +14,7 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
     "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
-    "schema", "settings", "version", "labels", "args", "binds", "quorum"];
+    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds"];
 /// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}",
     "{host}"];
@@ -31,7 +33,7 @@ fn complete(mut manifest: Value) -> Value {
 }
 
 fn built_in() -> Vec<Value> {
-    let found: Vec<Value> = serde_json::from_str(BUILT_IN).expect("blocks.json is valid");
+    let found = schema::read_all(BUILT_IN).expect("blocks.json is valid");
     found.into_iter().map(complete).collect()
 }
 
@@ -51,7 +53,7 @@ pub fn load(directory: &Path) -> Result<(), String> {
     for path in paths {
         let fail = |why: String| format!("{}: {why}", path.display());
         let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
-        let found: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
+        let found = schema::read(&text).map_err(&fail)?;
         check(&found).map_err(&fail)?;
         if all.iter().any(|other| other["block"] == found["block"]) {
             return Err(fail(format!("there is already a block named {}", found["block"])));
@@ -103,7 +105,7 @@ pub fn check(manifest: &Value) -> Result<(), String> {
     require(provides, "provides")?;
     require(manifest["runnable"].is_boolean(), "runnable")?;
     require(text("note").len() <= 200, "note")?;
-    for key in ["requires", "accepts"] {
+    for key in ["requires", "accepts", "holds"] {
         let ok = fields.get(key).is_none_or(|list| {
             list.as_array().is_some_and(|list| list.iter().all(|v| v.as_str().is_some_and(lower)))
         });
@@ -338,9 +340,9 @@ mod tests {
 
     #[test]
     fn the_published_schema_names_the_same_fields() {
-        let schema: Value = serde_json::from_str(include_str!("../../block.schema.json")).unwrap();
-        let mut named: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
-        let mut known = FIELDS.to_vec();
+        let published: Value = serde_json::from_str(include_str!("../../block.schema.json")).unwrap();
+        let mut named: Vec<&str> = published["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        let mut known = schema::top_lines();
         named.sort_unstable();
         known.sort_unstable();
         assert_eq!(named, known);
