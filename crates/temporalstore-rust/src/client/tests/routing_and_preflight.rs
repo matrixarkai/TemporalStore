@@ -946,6 +946,72 @@ fn client_backend_pool_skips_cached_route_after_continuous_failure_threshold() {
 }
 
 #[test]
+fn an_expired_route_is_looked_up_by_one_request_while_the_rest_use_it() {
+    // Without this every request in flight when a route expires does its own metaserver
+    // lookup and waits for it, once per shard per time-to-live.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let meta_addr = free_local_addr();
+    let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+    let lookups_for_listener = lookups.clone();
+    let meta_addr_for_listener = meta_addr.clone();
+    std::thread::spawn(move || {
+        serve(&meta_addr_for_listener, move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/shards/1") => {
+                    // Slow from the second lookup on, so the others arrive while one is out.
+                    if lookups_for_listener.fetch_add(1, Ordering::SeqCst) > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    json_response(
+                        200,
+                        &GetShardResponse {
+                            status: Status::ok(),
+                            location: Some(ShardLocation {
+                                registered_at_ms: 0,
+                                preferred_location: String::new(),
+                                state: crate::meta::MetaEntityState::Normal,
+                                shard_id: 1,
+                                server_addr: "server:1".to_string(),
+                                latest_snapshot: None,
+                            }),
+                        },
+                    )
+                }
+                _ => json_response(404, &Status::error("not_found", "not found")),
+            }
+        })
+        .unwrap();
+    });
+    wait_for_http(&meta_addr);
+
+    let client = TemporalStoreClient::with_options(ClientOptions {
+        meta_addr: Some(meta_addr.clone()),
+        route_cache_ttl_ms: 100,
+        // Longer than the slow lookup below, which the default would give up on.
+        io_timeout_ms: 5_000,
+        ..ClientOptions::default()
+    });
+    client.resolve_route(1, false, None).unwrap();
+    for round in 1..=2 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(client.resolve_route(1, false, None).unwrap(), "server:1");
+                });
+            }
+        });
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1 + round,
+            "round {round}: one lookup per expiry, however many requests were waiting"
+        );
+    }
+}
+
+#[test]
 fn client_opens_table_from_metaserver_topology() {
     let meta_addr = free_local_addr();
     let meta_addr_for_listener = meta_addr.clone();

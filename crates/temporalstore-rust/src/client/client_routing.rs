@@ -5,6 +5,33 @@
 use super::response_json::{post_batch_json, post_execute_json};
 use super::*;
 
+/// One request's turn to look up an expired route, given back when it drops.
+struct RouteRefresh<'a> {
+    claimed: &'a Mutex<std::collections::HashSet<ShardId>>,
+    shard_id: ShardId,
+}
+
+impl<'a> RouteRefresh<'a> {
+    fn claim(
+        claimed: &'a Mutex<std::collections::HashSet<ShardId>>,
+        shard_id: ShardId,
+    ) -> Option<Self> {
+        claimed
+            .lock()
+            .expect("client route refresh lock poisoned")
+            .insert(shard_id)
+            .then(|| Self { claimed, shard_id })
+    }
+}
+
+impl Drop for RouteRefresh<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut claimed) = self.claimed.lock() {
+            claimed.remove(&self.shard_id);
+        }
+    }
+}
+
 impl TemporalStoreClient {
     pub fn execute(&self, request: ExecuteRequest) -> Result<ExecuteResponse, HttpError> {
         post_execute_json(
@@ -400,16 +427,28 @@ impl TemporalStoreClient {
         preferred_location: Option<&str>,
     ) -> Result<String, ClientError> {
         let ttl = Duration::from_millis(self.inner.options.route_cache_ttl_ms);
+        // Held until the lookup below has stored its answer, or failed.
+        let mut _refresh = None;
         if !force_refresh {
-            let route_cache = self
+            let cached = self
                 .inner
                 .routes
                 .read()
-                .expect("client route cache lock poisoned");
-            if let Some(route) = route_cache.get(&shard_id) {
-                if route.fetched_at.elapsed() <= ttl {
-                    let server_addr =
-                        choose_cached_route(route, replica_read_policy, preferred_location);
+                .expect("client route cache lock poisoned")
+                .get(&shard_id)
+                .map(|route| {
+                    (
+                        choose_cached_route(route, replica_read_policy, preferred_location),
+                        route.fetched_at.elapsed() <= ttl,
+                    )
+                });
+            if let Some((server_addr, fresh)) = cached {
+                // An expired route is looked up again by one request. The others use it
+                // meanwhile: without this each of them made the same lookup and waited.
+                if !fresh {
+                    _refresh = RouteRefresh::claim(&self.inner.refreshing_routes, shard_id);
+                }
+                if _refresh.is_none() {
                     if self.backend_failure_is_continuous(
                         &server_addr,
                         continuous_failed_time_ms
