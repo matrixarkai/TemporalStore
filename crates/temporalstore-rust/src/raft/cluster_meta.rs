@@ -583,6 +583,36 @@ impl MetaRaftCluster {
         (candidates, by_node)
     }
 
+    /// Moves off data nodes gone for `gone_after_ms`, and the addresses of those nodes.
+    pub fn plan_raft_dead_replacements(
+        &self,
+        gone_after_ms: u64,
+        options: crate::meta::AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
+        let mut gone = BTreeMap::new();
+        let Ok(meta) = self.read_meta() else {
+            return (Vec::new(), gone);
+        };
+        if meta.is_meta_change_muted() {
+            return (Vec::new(), gone);
+        }
+        let plans = meta.plan_raft_dead_replacements(
+            gone_after_ms, current_time_ms(), options, projected_replicas,
+        );
+        if plans.is_empty() {
+            return (Vec::new(), gone);
+        }
+        let targets = meta.rebalance_server_addresses();
+        let servers = meta.list_servers().servers;
+        let candidates = plans.into_iter().filter_map(|plan| {
+            let dead = servers.iter().find(|server| Some(&server.server_addr) == plan.from_server.as_ref())?;
+            gone.insert(dead.node_id, dead.server_addr.clone());
+            targets.get(&plan.to_server).copied().map(|target| (plan, target))
+        }).collect();
+        (candidates, gone)
+    }
+
     pub fn list_proxies(&self) -> ListProxiesResponse {
         self.read_meta().map_or_else(
             |status| ListProxiesResponse {

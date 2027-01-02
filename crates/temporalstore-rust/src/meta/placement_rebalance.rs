@@ -676,6 +676,13 @@ fn balance_domain(
     }
 }
 
+/// A data node that has been silent for `gone_after_ms` and was frozen or dropped for it.
+fn server_is_gone(server: &ServerMetaInfo, gone_after_ms: u64, now_ms: u64) -> bool {
+    server.state != MetaEntityState::Normal
+        && server.node_id != 0
+        && now_ms.saturating_sub(server.last_heartbeat_ms) >= gone_after_ms
+}
+
 fn eligible_for_raft_rebalance(server: &ServerMetaInfo) -> bool {
     server.state == MetaEntityState::Normal && server.node_id != 0 && !server.reboot_detected
 }
@@ -766,6 +773,102 @@ impl SingleNodeMeta {
         projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
     ) -> Vec<ShardReassignment> {
         self.plan_placement_rebalance(options, true, projected_replicas)
+    }
+
+    /// Moves that take over from a data node gone for `gone_after_ms`, at most one per shard.
+    /// A shard is repaired only while a majority of its copies still report it, so that the
+    /// new copy is admitted by the survivors. Zero turns this off.
+    pub(crate) fn plan_raft_dead_replacements(
+        &self,
+        gone_after_ms: u64,
+        now_ms: u64,
+        options: AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> Vec<ShardReassignment> {
+        let mut plans: Vec<ShardReassignment> = Vec::new();
+        if gone_after_ms == 0 {
+            return plans;
+        }
+        let state = self.inner.read().expect("meta lock poisoned");
+        let voted = |shard: &&ServerShardServingState| {
+            shard.loaded && shard.raft_role.is_some_and(|role| !role.is_learner)
+        };
+        let mut held = BTreeMap::<ShardId, BTreeSet<&str>>::new();
+        let mut load = BTreeMap::<&str, usize>::new();
+        let mut locations = BTreeMap::<&str, Location>::new();
+        for (addr, server) in &state.servers {
+            locations.insert(addr.as_str(), Location::parse(&server.location));
+            if !eligible_for_raft_rebalance(server) {
+                continue;
+            }
+            *load.entry(addr.as_str()).or_default() += 0;
+            for shard in server.shard_states.iter().filter(voted) {
+                held.entry(shard.shard_id).or_default().insert(addr.as_str());
+                *load.entry(addr.as_str()).or_default() += 1;
+            }
+        }
+        let owners = shard_owning_tables(&state);
+        let placements = Self::shard_placements_from_state(&state);
+        for (dead, server) in state.servers.iter().filter(|(_, server)| {
+            server_is_gone(server, gone_after_ms, now_ms)
+        }) {
+            for shard_id in server.shard_states.iter().filter(voted).map(|shard| shard.shard_id) {
+                if plans.len() >= options.max_moves {
+                    return plans;
+                }
+                if projected_replicas.contains_key(&shard_id)
+                    || plans.iter().any(|plan| plan.shard_id == shard_id)
+                {
+                    continue;
+                }
+                let Some(table) = owners.get(&shard_id)
+                    .filter(|table| table.info.state == MetaEntityState::Normal)
+                else {
+                    continue;
+                };
+                let copies = table.info.replica_count as usize;
+                let Some(survivors) = held.get(&shard_id)
+                    .filter(|survivors| survivors.len() > copies / 2 && survivors.len() < copies)
+                else {
+                    continue;
+                };
+                let placement = placements.get(&shard_id);
+                let preferred = placement
+                    .map(|placement| placement.preferred_location.as_str())
+                    .filter(|wanted| !wanted.is_empty())
+                    .map(Location::parse)
+                    // Only keep a preference the dead copy was meeting.
+                    .filter(|wanted| locations[dead.as_str()].belongs_to(wanted));
+                let slots = placement
+                    .map(|placement| placement.placement_set.iter().map(|slot| Location::parse(slot)).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let mut reported = survivors.iter().map(|addr| addr.to_string()).collect::<BTreeSet<_>>();
+                reported.insert(dead.clone());
+                let hosts = survivors.iter().map(|addr| server_host(addr)).collect::<BTreeSet<_>>();
+                let Some((&target, _)) = load.iter()
+                    .filter(|(target, _)| {
+                        let target: &str = target;
+                        !survivors.contains(target)
+                            && (!options.distinct_replica_hosts || !hosts.contains(&server_host(target)))
+                            && preferred.as_ref().is_none_or(|wanted| locations[target].belongs_to(wanted))
+                            && (slots.is_empty() || replacement_matches_placement(
+                                &slots, Some(&reported), dead, target, &locations,
+                            ))
+                    })
+                    .min_by_key(|(&addr, &count)| (count, addr))
+                else {
+                    continue;
+                };
+                *load.get_mut(target).expect("chosen from load") += 1;
+                plans.push(ShardReassignment {
+                    shard_id,
+                    from_server: Some(dead.clone()),
+                    to_server: target.to_string(),
+                    reason: ShardReassignmentReason::OwnerUnavailable,
+                });
+            }
+        }
+        plans
     }
 
     pub(crate) fn rebalance_server_addresses(&self) -> BTreeMap<String, u64> {
@@ -981,6 +1084,64 @@ mod tests {
             assert_eq!(plans[0].from_server.as_deref(), Some(source));
             assert_eq!(plans[0].to_server, expected);
         }
+    }
+
+    /// Three copies of shard 1 on `a`, `b` and `c`, a spare `d`, and `a` silent and frozen.
+    fn cluster_with_a_silent_node(reporting: &[&str]) -> SingleNodeMeta {
+        let meta = SingleNodeMeta::default();
+        let address = |name: &str| format!("{name}:1");
+        for (node, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            assert!(meta.register_server(serde_json::from_value(serde_json::json!({
+                "server_addr": address(name), "node_id": node as u64 + 1,
+            })).unwrap()).status.ok);
+        }
+        assert!(meta.add_namespace(serde_json::from_value(serde_json::json!({"namespace": "n"})).unwrap()).status.ok);
+        assert!(meta.add_table(serde_json::from_value(serde_json::json!({
+            "namespace": "n", "table_name": "t", "first_shard_id": 1, "shard_count": 1, "replica_count": 3,
+        })).unwrap()).status.ok);
+        assert!(meta.register_shard(serde_json::from_value(serde_json::json!({
+            "shard_id": 1, "server_addr": address("b"),
+        })).unwrap()).status.ok);
+        {
+            let mut state = meta.inner.write().expect("meta lock poisoned");
+            for name in reporting {
+                let server = state.servers.get_mut(&address(name)).unwrap();
+                server.shard_states = vec![ServerShardServingState {
+                    shard_id: 1,
+                    loaded: true,
+                    raft_role: Some(DataRaftShardRole { term: 1, is_leader: false, is_learner: false }),
+                    ..Default::default()
+                }];
+            }
+            let silent = state.servers.get_mut("a:1").unwrap();
+            silent.state = MetaEntityState::Frozen;
+            silent.last_heartbeat_ms = 1_000;
+        }
+        meta
+    }
+
+    fn replacements(meta: &SingleNodeMeta, gone_after_ms: u64, now_ms: u64) -> Vec<ShardReassignment> {
+        meta.plan_raft_dead_replacements(
+            gone_after_ms, now_ms, AutoRebalanceOptions::default(), &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn a_copy_on_a_silent_node_moves_to_the_spare() {
+        let meta = cluster_with_a_silent_node(&["a", "b", "c"]);
+        let plans = replacements(&meta, 5_000, 10_000);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].from_server.as_deref(), Some("a:1"));
+        assert_eq!(plans[0].to_server, "d:1");
+    }
+
+    #[test]
+    fn nothing_moves_early_when_off_or_without_a_majority() {
+        let meta = cluster_with_a_silent_node(&["a", "b", "c"]);
+        assert!(replacements(&meta, 5_000, 5_999).is_empty(), "not silent for long enough");
+        assert!(replacements(&meta, 0, 10_000).is_empty(), "off");
+        let meta = cluster_with_a_silent_node(&["a", "b"]);
+        assert!(replacements(&meta, 5_000, 10_000).is_empty(), "one survivor of three");
     }
 
     /// Every shard `ids` belongs to `table`, pinned to `location` ("" = anywhere).
