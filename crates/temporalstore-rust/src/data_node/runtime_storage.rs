@@ -5858,7 +5858,8 @@ impl IndexGcStage<'_> {
     ) -> (StageStep, StorageManagerLoopReport) {
         let started = std::time::Instant::now();
         let options = context.options;
-        let engine = &self.runtime.inner.engine;
+        // The index log of the engine that takes this shard's writes is the one that grows.
+        let engine = self.runtime.inner.storage_engine(shard);
         let idle = || {
             (
                 StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() },
@@ -7720,6 +7721,37 @@ mod index_gc_stage_tests {
             item += 1;
             assert!(item < 400_000, "PRECONDITION: the index log grows with writes");
         }
+    }
+
+    /// A server that routes a shard's commands to its own engine, as a consensus group does.
+    #[derive(Debug)]
+    struct OwnEngine(TemporalEngine);
+
+    impl crate::data_node::ShardLeadershipSource for OwnEngine {
+        fn shard_leadership(&self, _: u64) -> crate::data_node::ShardLeadership {
+            crate::data_node::ShardLeadership::Leading
+        }
+
+        fn shard_storage_engine(&self, _: u64) -> Option<TemporalEngine> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_index_stage_collects_the_engine_that_takes_the_writes() {
+        let _value_once = crate::engine::value_once_in_test(false);
+        let front_dir = tempfile::tempdir().unwrap();
+        let group_dir = tempfile::tempdir().unwrap();
+        let (_front, runtime) = runtime_over(front_dir.path());
+        let (group, _unused) = runtime_over(group_dir.path());
+        runtime.set_shard_leadership_source(std::sync::Arc::new(OwnEngine(group.clone())));
+        // Only the group's index log is over the floor; the node's own engine has no writes.
+        over_the_floor(&group);
+        let before = attempts();
+
+        call(&runtime, &mut IndexGcCursor::default(), &StorageManagerOptions::default());
+
+        assert_eq!(attempts(), before + 1, "the stage did not look at the log that grew");
     }
 
     /// OVER THE FLOOR WITH NOTHING TO COLLECT, THE STAGE WAITS FOR THE FRONTIER. The first call
