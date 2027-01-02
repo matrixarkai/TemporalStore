@@ -3830,6 +3830,24 @@ message MfMetaSnapshot {
   map<uint64, uint64> data_raft_shards = 18;
   map<uint64, MfTablePlacementUnits> table_placement_units = 19;
   map<string, MfStoredDocument> documents = 20;
+  MfDocumentPartition document_partition = 21;
+}
+
+message MfDocumentPartition {
+  string start = 1;
+  string end = 2;
+  string sealed_from = 3;
+  uint64 epoch = 4;
+}
+
+message MfSetDocumentPartitionRequest {
+  MfDocumentPartition partition = 1;
+  uint64 if_epoch = 2;
+  map<string, MfStoredDocument> import = 3;
+}
+
+message MfMetaMutationSetDocumentPartition {
+  MfSetDocumentPartitionRequest f0 = 1;
 }
 
 message MfStoredDocument {
@@ -4054,6 +4072,7 @@ message MfMetaMutation {
     MfMetaMutationSetMetaChangeMuted set_meta_change_muted = 30;
     MfMetaMutationInstallSnapshot install_snapshot = 31;
     MfMetaMutationPutDocument put_document = 32;
+    MfMetaMutationSetDocumentPartition set_document_partition = 33;
   }
 }
 
