@@ -50,6 +50,7 @@ requirement in itself.
 | Data nodes follow the leader | Exists today |
 | A data node lost for good is replaced | Not done: the metaserver moves a copy only off a node that answers, with every voter up, so the shard stays on the copies left (#5132) |
 | Restarting everything, and restarting one process at a time under writes | Tested in #5129 and #5133 |
+| A replicated metaserver takes heartbeats from a node with many shards | Fixed in #5136; before it, over about 15 shards per node every heartbeat was refused |
 | Survives losing a zone, on separate machines | Not tested: every failover test runs on one machine |
 | Access control and transport security between every caller and the metaserver | To be specified |
 | Upgrade and rollback | An older binary cannot read the new log entries; no procedure |
@@ -57,6 +58,24 @@ requirement in itself.
 | Tables and shards in more than one metadata group | First version in #5126 and #5127: namespaces and their data nodes move to an empty group. No record of which group holds which namespace yet |
 | Load: heartbeat and lookup latency and memory at 10 times the units and stored data | Not measured |
 | Launching on more than one machine from Studio | Not tried |
+
+## Replacing a data node that died
+
+A replicated metaserver moves a copy of a shard only while every voter answers, so the move is a
+balancing tool and not a repair. Replacing a dead voter needs each of these to work with one voter
+silent, and nothing else to change:
+
+| Step | Today | Needed |
+|---|---|---|
+| Planning | Only balancing moves are planned | A move whose source is a voter on a node frozen for longer than a set time |
+| Admission | Every voter must be alive and report its load | A majority of voters, confirmed in one term |
+| Load description | Read from the node that is leaving | Read from the leader |
+| New learner | Registered on every voter | Registered on the live voters, and caught up before the change |
+| Removing the old voter | Unload is sent to the leaving node | Skipped for a node that is gone; a node that returns drops its copy |
+
+The rules that keep it safe: never act without a majority, replace one voter of a shard at a time,
+and wait long enough that a restart is not taken for a loss. `test_replace_node.py` (#5132) reports a
+skip until this exists and passes once it does.
 
 ## Next
 
