@@ -13,6 +13,12 @@
      {"name": "shard-raft", "block": "matrixraft-placed"},
      {"name": "data", "block": "datanode", "count": 3, "uses": ["meta", "shard-raft"]},
      {"name": "shards", "block": "temporalstore-shard", "uses": ["meta", "shard-raft"]}]},
+  {"name": "chunk-store", "title": "Chunk store", "about": "Objects cut into erasure-coded chunks; a lost node's are rebuilt on another.",
+   "nodes": [
+     {"name": "raft", "block": "meta-raft"},
+     {"name": "meta", "block": "metaserver", "count": 3, "uses": ["raft"]},
+     {"name": "store", "block": "chunk-node", "count": 4, "uses": ["meta"]},
+     {"name": "groups", "block": "chunk-group", "uses": ["meta"]}]},
   {"name": "kv-cache", "title": "KV cache for Redis clients", "about": "SET and GET from a Redis client, with a memory cache.",
    "nodes": [
      {"name": "meta", "block": "metaserver"},
