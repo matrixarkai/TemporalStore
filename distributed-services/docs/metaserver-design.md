@@ -354,6 +354,47 @@ to learn them from `root`.
 **To decide:** whether the key is the namespace (simple, but one huge namespace cannot be split) or
 namespace and table; and whether a person starts a split (proposed) or the metaserver does.
 
+#### Splitting tables and shards
+
+A proposal for agreement; none of it is built.
+
+**What the records allow today.** Three things in the TemporalStore metaserver decide the shape:
+
+- Shard ids come from one sequence: a table is `first_shard_id` and `shard_count`. Two groups
+  allocating on their own would hand out the same ids.
+- Data nodes are not tied to a namespace. One node can hold shards of any table.
+- A node registers with, and sends heartbeats to, one group.
+
+**Proposed shape.** A data node belongs to exactly one group. A group owns some namespaces and the
+nodes that serve them. `root` holds the group map and gives each group blocks of shard ids.
+Namespaces that share a node stay in the same group, so a split is possible only along a set of
+namespaces whose nodes serve nothing else. Placing new namespaces on separate node sets is what
+keeps a split possible later.
+
+**Moving a set of namespaces and its nodes**, each step one replicated change:
+
+1. `root` records the intent and the target group.
+2. The source seals the set: no table changes, no rebalancing and no failover for its shards.
+3. The source exports the namespaces, tables, shard locations, nodes and replication group state.
+4. The target installs them and gives every moved node a fresh heartbeat grace period.
+5. `root` moves the set to the target under a higher epoch.
+6. The source answers the moved nodes' next heartbeat with `wrong_partition` and the target's
+   addresses; the nodes register there. Then it drops the records.
+
+Data is not copied: shards stay on their nodes. The price is that a node lost between steps 2 and 6
+is not failed over until the move ends, so a move must be short and bounded.
+
+**Engine changes needed:** shard id blocks from `root`; export and import of a namespace set; a
+heartbeat reply that can send a node elsewhere, followed by data nodes; proxies and clients that ask
+`root` which group holds a namespace.
+
+**Done when** a test moves a namespace under reads and writes, loses the leader of either group at
+each step, and loses a moved node afterwards and sees it failed over by the target.
+
+**To decide:** (1) one node, one group, or nodes shared between groups with capacity divided by
+`root` (no node moves, but every group places onto the same nodes and they heartbeat to several);
+(2) whether pausing failover for the moving shards during a move is acceptable.
+
 ## Where the two customers are today
 
 | | TemporalStore metaserver | MatrixObject metaserver |
