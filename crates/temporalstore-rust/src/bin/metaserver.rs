@@ -3452,6 +3452,42 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_announces_its_stop_is_frozen_not_dropped() {
+        use temporalstore_rust::meta::{FreezeReason, MetaEntityState, RegisterServerRequest};
+
+        let meta = SingleNodeMeta::default();
+        meta.register_server(RegisterServerRequest {
+            grpc_addr: None,
+            registered_at_ms: 0,
+            numa_nodes: Vec::new(),
+            server_addr: "node-a".to_string(),
+            node_id: 1,
+            location: "rack-1".to_string(),
+            binary_version: "v1".to_string(),
+        });
+        let backend = MetaBackend::Single(meta.clone());
+        let (code, _) = handle(
+            &backend,
+            &MetaTaskScheduler::default(),
+            HttpRequest {
+                method: "POST".to_string(),
+                path: "/HeartbeatService/ServerNotifyStop".to_string(),
+                body: br#"{"server_addr":"node-a"}"#.to_vec(),
+            },
+        );
+        assert_eq!(code, 200);
+
+        let server = meta
+            .list_servers()
+            .servers
+            .into_iter()
+            .find(|server| server.server_addr == "node-a")
+            .expect("a server that stops for a restart stays registered");
+        assert_eq!(server.state, MetaEntityState::Frozen);
+        assert_eq!(server.freeze_reason, FreezeReason::Stopping);
+    }
+
+    #[test]
     fn opening_and_closing_a_table_report_its_version_and_state() {
         use temporalstore_rust::meta::{
             AddTableRequest, DeleteTableRequest, GetTableTopologyRequest, RegisterServerRequest,

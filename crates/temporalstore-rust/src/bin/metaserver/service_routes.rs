@@ -245,15 +245,9 @@ fn handle_heartbeat_service_route(
         ("POST", "/HeartbeatService/ServerNotifyStop") => {
             parse_or(&request.body, |req: HeartbeatServerRequest| {
                 let endpoint = heartbeat_server_addr(&req);
-                backend_call!(
-                    meta,
-                    drop_server,
-                    StateChangeRequest {
-                        reason: FreezeReason::Unspecified,
-                        endpoint,
-                        freeze_cooldown_ms: 0,
-                    }
-                )
+                // Frozen, not dropped: a server that says it is stopping is
+                // expected back, and dropping it forgets where it belonged.
+                backend_call!(meta, notify_server_stop, NotifyStopRequest { endpoint })
             })
         }
         ("POST", "/HeartbeatService/ProxyHeartbeat") => {

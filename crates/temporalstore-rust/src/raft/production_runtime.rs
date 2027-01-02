@@ -1674,13 +1674,7 @@ impl ProductionMetaRaftRuntime {
                 if stale_server_after_ms > 0
                     && last_failure_detector.elapsed() >= failure_detector_interval
                 {
-                    let is_leader = cluster.network.as_ref().is_none_or(|network| {
-                        use openraft::async_runtime::WatchReceiver;
-                        let metrics = network.raft.metrics();
-                        let metrics = metrics.borrow_watched();
-                        metrics.current_leader == Some(metrics.id)
-                    });
-                    if is_leader {
+                    if cluster.leads_metadata() {
                         let _ = cluster.freeze_stale_servers(stale_server_after_ms);
                     }
                     last_failure_detector = InstantCompat::now();

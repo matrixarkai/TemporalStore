@@ -109,7 +109,30 @@ impl MetaRaftCluster {
         }
     }
 
+    /// Whether this node is the one whose view of the servers counts. Without a
+    /// network there is a single process, and it does.
+    pub(super) fn leads_metadata(&self) -> bool {
+        self.network.as_ref().is_none_or(|network| {
+            let metrics = network.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            metrics.current_leader == Some(metrics.id)
+        })
+    }
+
     pub fn server_heartbeat(&self, request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
+        // Only the leader convicts a silent server, so only the leader may take
+        // a beat. A follower that answered "ok" recorded it in its own copy,
+        // and the datanode had no reason to look for the leader while the
+        // leader counted it as gone.
+        if !self.leads_metadata() {
+            return ServerHeartbeatResponse {
+                status: Status::error("not_leader", "server heartbeats go to the metadata leader"),
+                forbid_auto_register: false,
+                topology_version: 0,
+                server_state: String::new(),
+                cache_budgets: Vec::new(),
+            };
+        }
         self.read_meta().map_or_else(
             |status| ServerHeartbeatResponse {
                 status,
