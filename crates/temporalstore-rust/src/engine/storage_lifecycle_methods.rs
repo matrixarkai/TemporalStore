@@ -1899,6 +1899,8 @@ impl TemporalEngine {
         surface_stream_abort: bool,
     ) -> Result<StorageLifecycleReport, Status> {
         let plan_started = std::time::Instant::now();
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("round: lifecycle plan");
         let mut plan = self.storage_lifecycle_plan_with_report_details(request.clone(), detailed_report);
         let has_relocation_reason = plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation");
         let refresh_stored_export = request.prune_bucket_dump_manifests && (planned_page_relocation || has_relocation_reason)
@@ -1979,6 +1981,8 @@ impl TemporalEngine {
         let after_started = std::time::Instant::now();
         // A LIFECYCLE STEP DROPS NO RESIDENT VALUE. Resident values leave the engine cache when the
         // dump writes their blocks, never by a whole-shard drop.
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("round: warmup purge prune");
         let (cache_entries_removed, cache_disk_bytes_removed) = (0usize, 0u64);
         let cache_warmup = if request.warm_cache {
             self.storage_cache_warmup_report(request.shard_id, plan.selected_dump_buckets.clone())
@@ -2012,6 +2016,8 @@ impl TemporalEngine {
                 request.block_gc_raft_snapshot_refs.clone(),
             )
         });
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("round: lifecycle report");
         // ONE listing of the live blocks for the object lifecycle and the four report samples below,
         // taken only for a detailed report. They were two listings under two reads of the shard,
         // taken a few statements apart.

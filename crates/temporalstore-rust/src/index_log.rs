@@ -2067,6 +2067,10 @@ struct IndexStreamHandle {
     /// A leaf lock: nothing else is taken while it is held. It may be taken while the stream lock is
     /// held (the compare-and-append does), never the other way round.
     bucket_dumps: Arc<Mutex<Vec<(u32, u64, u64)>>>,
+    /// Held by whoever is appending bucket dump records, across every hold of its append. A dump
+    /// releases the stream between holds so writers get in; this keeps another appender of bucket
+    /// records out until the whole append is down. Taken BEFORE the meta and stream locks.
+    bucket_dump_appender: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2449,6 +2453,9 @@ struct IndexLogInner {
     /// needs the log complete waits on `flight` until it is written, and never writes around it.
     flushing: bool,
     flight: Arc<std::sync::Condvar>,
+    /// Callers blocked on `flushing`. A dump appending in holds lets them through before it
+    /// takes the next one; the lock alone would hand it straight back to the dump.
+    flush_waiters: usize,
 }
 
 /// The largest scratch buffer worth keeping between appends.
@@ -3223,6 +3230,7 @@ impl LocalIndexLogStore {
                 stuck: Vec::new(),
                 flushing: false,
                 flight: Arc::new(std::sync::Condvar::new()),
+                flush_waiters: 0,
             }));
             Arc::new(IndexStreamHandle {
                 physical_sequence: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -3232,6 +3240,7 @@ impl LocalIndexLogStore {
                 flush,
                 meta: Arc::new(Mutex::new(None)),
                 bucket_dumps: Arc::new(Mutex::new(Vec::new())),
+                bucket_dump_appender: Arc::new(Mutex::new(())),
             })
         });
         Arc::clone(handle)
@@ -3243,6 +3252,10 @@ impl LocalIndexLogStore {
 
     fn meta_slot(&self, shard_id: ShardId) -> Arc<Mutex<Option<MetaItem>>> {
         Arc::clone(&self.handle(shard_id).meta)
+    }
+
+    fn bucket_dump_appender(&self, shard_id: ShardId) -> Arc<Mutex<()>> {
+        Arc::clone(&self.handle(shard_id).bucket_dump_appender)
     }
 
     fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u32, u64, u64)>>> {
@@ -3710,6 +3723,8 @@ impl LocalIndexLogStore {
         if dumps.is_empty() || bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(Vec::new());
         }
+        let appender = self.bucket_dump_appender(shard_id);
+        let _appending = appender.lock().expect("bucket dump appender poisoned");
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
         // Queued records are written first, with the lock handed back to us; the ledger is then
@@ -3742,6 +3757,8 @@ impl LocalIndexLogStore {
             return Ok(None);
         }
         let routing_bucket = dump.routing_bucket;
+        let appender = self.bucket_dump_appender(shard_id);
+        let _appending = appender.lock().expect("bucket dump appender poisoned");
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
         inner = flush_queued_ok(&stream, inner)?;
@@ -3782,6 +3799,8 @@ impl LocalIndexLogStore {
         if dumps.is_empty() || !self.supports_same_piece_dump() {
             return Ok(None);
         }
+        let appender = self.bucket_dump_appender(shard_id);
+        let _appending = appender.lock().expect("bucket dump appender poisoned");
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let mut meta = match cached.as_ref() {
@@ -3934,75 +3953,111 @@ impl LocalIndexLogStore {
         drop(retired);
         Ok(Some((end, authority)))
     }
-    fn append_bucket_dumps_flushed<K: crate::engine::key_state_wire::KeyStateBlob, I: DumpItemList>(
+    /// Appends `dumps` in holds of at most [`DUMP_ITEMS_PER_HOLD`] items (a bucket's record is
+    /// never split). Between holds the stream is free, so a writer waits for one hold and not for
+    /// the whole dump; its records take sequences between ours. The caller holds the shard's
+    /// bucket dump appender, so no other bucket record can land between the holds.
+    fn append_bucket_dumps_flushed<'s, K: crate::engine::key_state_wire::KeyStateBlob, I: DumpItemList>(
         &self,
         shard_id: ShardId,
-        stream: &Mutex<IndexLogInner>,
-        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
+        stream: &'s Mutex<IndexLogInner>,
+        inner: std::sync::MutexGuard<'s, IndexLogInner>,
         dumps: Vec<BucketDump<K, I>>,
     ) -> Result<Vec<u64>, IndexLogError> {
-        inner.ensure_root()?;
-        let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
-            Some(sequence) => sequence,
-            None => {
-                let sequence = last_sequence_at(&inner.root, shard_id)?;
-                inner.last_sequence_by_shard.insert(shard_id, sequence);
-                sequence
-            }
-        };
-        let count = dumps.len();
-        let end_sequence = u64::try_from(count).ok().and_then(|count| last_sequence.checked_add(count))
-            .ok_or_else(|| IndexLogError::Encoding("bucket dump sequence range exhausted".into()))?;
-        // Reserve the complete ordered range before other writers can queue behind it.
-        inner.last_sequence_by_shard.insert(shard_id, end_sequence);
-        inner.flushing = true;
-        let mut flight = FlushFlag { stream, armed: true };
-        drop(inner);
-        let mut sequences = Vec::with_capacity(count);
-        let mut noted = Vec::with_capacity(count);
-        let mut bytes = Vec::new();
-        let mut frames = Vec::new();
-        let mut target = prepare_bucket_dump_batch(stream, shard_id)?;
-        for (position, dump) in dumps.into_iter().enumerate() {
-            let next_sequence = last_sequence + position as u64 + 1;
-            let record_dumped_wal_sequence = dump.dumped_wal_sequence;
-            let record_routing_bucket = dump.routing_bucket;
-            let record = BorrowedBucketDump {
-                durable_slab_cut: None,
-                shard_id,
-                sequence: next_sequence,
-                dump: &dump,
+        let mut sequences = Vec::with_capacity(dumps.len());
+        let mut dumps = dumps.into_iter().peekable();
+        let mut held = Some(inner);
+        let items_per_hold = dump_items_per_hold();
+        while dumps.peek().is_some() {
+            let mut inner = match held.take() {
+                Some(inner) => inner,
+                None => {
+                    // Whoever waited out the last hold goes first.
+                    let mut inner = stream.lock().expect("index log lock poisoned");
+                    let flight = Arc::clone(&inner.flight);
+                    while inner.flush_waiters > 0 {
+                        inner = flight.wait(inner).expect("index log lock poisoned");
+                    }
+                    flush_queued_ok(stream, inner)?
+                }
             };
-            let held = encode_under_the_lock_in_test().then(|| stream.lock().expect("index log lock poisoned"));
-            #[cfg(test)]
-            if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
-                let _ = arrived.send(());
-                resume.recv_timeout(std::time::Duration::from_secs(10)).expect("bucket encode was not released");
+            let mut items = 0;
+            let mut hold = Vec::new();
+            while let Some(dump) = dumps.next_if(|dump| {
+                hold.is_empty() || items + dump_record_entries(dump) <= items_per_hold
+            }) {
+                items += dump_record_entries(&dump);
+                hold.push(dump);
             }
-            let framed = crate::log_framing::encode_record(&encode_index_payload(&record)?);
-            drop(held);
-            frames.push(FrameMeta { sequence: next_sequence, applied_wal_sequence: None,
-                carries_content: true, len: framed.len() as u64, items: dump.items.as_items().len() as u64 });
-            bytes.extend_from_slice(&framed);
-            sequences.push(next_sequence);
-            noted.push((record_routing_bucket, next_sequence, record_dumped_wal_sequence));
-            let last = position + 1 == count;
-            if last || bytes.len() >= target.limit {
-                write_bucket_dump_batch(stream, shard_id, &target, &bytes, &frames, last)?;
-                bytes.clear();
-                frames.clear();
-                if !last { target = prepare_bucket_dump_batch(stream, shard_id)?; }
+            // The last hold syncs, which covers the earlier holds written to the same piece.
+            let last_hold = dumps.peek().is_none();
+            inner.ensure_root()?;
+            let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
+                Some(sequence) => sequence,
+                None => {
+                    let sequence = last_sequence_at(&inner.root, shard_id)?;
+                    inner.last_sequence_by_shard.insert(shard_id, sequence);
+                    sequence
+                }
+            };
+            let count = hold.len();
+            let end_sequence = u64::try_from(count).ok().and_then(|count| last_sequence.checked_add(count))
+                .ok_or_else(|| IndexLogError::Encoding("bucket dump sequence range exhausted".into()))?;
+            // Reserve this hold's ordered range before other writers can queue behind it.
+            inner.last_sequence_by_shard.insert(shard_id, end_sequence);
+            inner.flushing = true;
+            let mut flight = FlushFlag { stream, armed: true };
+            drop(inner);
+            let mut noted = Vec::with_capacity(count);
+            let mut bytes = Vec::new();
+            let mut frames = Vec::new();
+            let mut target = prepare_bucket_dump_batch(stream, shard_id)?;
+            for (position, dump) in hold.into_iter().enumerate() {
+                let next_sequence = last_sequence + position as u64 + 1;
+                let record_dumped_wal_sequence = dump.dumped_wal_sequence;
+                let record_routing_bucket = dump.routing_bucket;
+                let record = BorrowedBucketDump {
+                    durable_slab_cut: None,
+                    shard_id,
+                    sequence: next_sequence,
+                    dump: &dump,
+                };
+                let held = encode_under_the_lock_in_test().then(|| stream.lock().expect("index log lock poisoned"));
+                #[cfg(test)]
+                if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
+                    let _ = arrived.send(());
+                    resume.recv_timeout(std::time::Duration::from_secs(10)).expect("bucket encode was not released");
+                }
+                let framed = crate::log_framing::encode_record(&encode_index_payload(&record)?);
+                drop(held);
+                frames.push(FrameMeta { sequence: next_sequence, applied_wal_sequence: None,
+                    carries_content: true, len: framed.len() as u64, items: dump.items.as_items().len() as u64 });
+                bytes.extend_from_slice(&framed);
+                sequences.push(next_sequence);
+                noted.push((record_routing_bucket, next_sequence, record_dumped_wal_sequence));
+                let last = position + 1 == count;
+                if last || bytes.len() >= target.limit {
+                    write_bucket_dump_batch(stream, shard_id, &target, &bytes, &frames, last && last_hold)?;
+                    bytes.clear();
+                    frames.clear();
+                    if !last { target = prepare_bucket_dump_batch(stream, shard_id)?; }
+                }
+            }
+            let mut inner = stream.lock().expect("index log lock poisoned");
+            self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
+            flight.armed = false;
+            inner.flushing = false;
+            inner.flight.notify_all();
+            drop(inner);
+            #[cfg(test)]
+            if !last_hold {
+                if let Some(between) = BETWEEN_BUCKET_DUMP_HOLDS.with(|slot| slot.borrow_mut().take()) {
+                    between();
+                }
             }
         }
-        let mut inner = stream.lock().expect("index log lock poisoned");
-        self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
-        flight.armed = false;
-        inner.flushing = false;
-        inner.flight.notify_all();
-        drop(inner);
         Ok(sequences)
     }
-
     /// Every [`BucketDumpRecord`] in the shard's log, oldest first. Records of every other shape
     /// are passed over by their shape byte, never decoded.
     pub fn for_each_bucket_dump_record(
@@ -6492,8 +6547,13 @@ fn flush_queued<'a>(
 ) -> (std::sync::MutexGuard<'a, IndexLogInner>, Result<(), IndexLogError>) {
     if inner.flushing {
         let flight = Arc::clone(&inner.flight);
+        inner.flush_waiters += 1;
         while inner.flushing {
             inner = flight.wait(inner).expect("index log lock poisoned");
+        }
+        inner.flush_waiters -= 1;
+        if inner.flush_waiters == 0 {
+            flight.notify_all();
         }
     }
     if let Err(err) = inner.repair_failed_append() {
@@ -6739,6 +6799,38 @@ fn write_frames_locked(
 }
 
 const INDEX_DUMP_BATCH_BYTES: usize = 512 * 1024;
+
+/// Most items and key states a dump encodes and writes while writers of the stream wait.
+const DUMP_ITEMS_PER_HOLD: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next bucket dump append, between its first two holds.
+    pub(crate) static BETWEEN_BUCKET_DUMP_HOLDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// This thread's bucket dump appends hold at most this many items, so a small test has holds.
+    pub(crate) static DUMP_ITEMS_PER_HOLD_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What a dump record costs to encode: its index items and the keys whose state it carries.
+fn dump_record_entries<K, I: DumpItemList>(dump: &BucketDump<K, I>) -> usize {
+    dump.items.as_items().len() + dump.key_states.len()
+}
+
+fn dump_items_per_hold() -> usize {
+    // One hold for the whole append, the behaviour before, for measuring the two in one binary.
+    #[cfg(test)]
+    {
+        if std::env::var_os("TS_DUMP_APPENDS_IN_ONE_HOLD").is_some() {
+            return usize::MAX;
+        }
+        if let Some(items) = DUMP_ITEMS_PER_HOLD_FOR_TEST.with(std::cell::Cell::get) {
+            return items;
+        }
+    }
+    DUMP_ITEMS_PER_HOLD
+}
 
 struct DumpBatchTarget {
     file: BatchTarget,

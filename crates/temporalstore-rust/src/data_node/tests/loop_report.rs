@@ -73,6 +73,29 @@ const LOOP_STAGES: [&str; 8] = [
     "reap_metrics",
 ];
 
+/// The write that seeds or dirties key `index`. Strings by default; `LOOP_MIXED=1` spreads the
+/// keys over strings, hashes, sets and sorted sets, a quarter each. A dump of strings alone can
+/// capture just the selected buckets, so a strings-only corpus does not show what the others pay.
+fn seed_write(index: usize, fill: u8) -> Command {
+    let key = format!("loop-{index:06}");
+    let value = vec![fill; 96];
+    let mixed = std::env::var("LOOP_MIXED").is_ok_and(|value| value == "1");
+    match if mixed { index % 4 } else { 0 } {
+        1 => Command::HashSet {
+            key,
+            field: "field".to_string(),
+            value,
+        },
+        2 => Command::SetAdd { key, member: value },
+        3 => Command::ZSetAdd {
+            key,
+            member: value,
+            score: 1.0,
+        },
+        _ => Command::StringSet { key, value },
+    }
+}
+
 fn seeded_runtime(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
@@ -94,10 +117,7 @@ fn seeded_runtime(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     for index in 0..keys {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
-            command: Command::StringSet {
-                key: format!("loop-{index:06}"),
-                value: vec![b'v'; 96],
-            },
+            command: seed_write(index, b'v'),
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
@@ -1228,12 +1248,29 @@ fn what_a_writer_waits_during_each_stage_of_a_dumping_round() {
     for index in 0..keys.min(2000) {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
-            command: Command::StringSet {
-                key: format!("loop-{index:06}"),
-                value: vec![b'w'; 96],
-            },
+            command: seed_write(index, b'w'),
         });
         assert!(response.status.ok, "dirtying write {index}: {:?}", response.status);
+    }
+    // `LOOP_TTL=<n>` adds n keys that are already due when the round starts, so the expire stage
+    // has work. Without it the stage has nothing to remove and its row says nothing.
+    let due = std::env::var("LOOP_TTL")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0usize);
+    for index in 0..due {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSetEx {
+                key: format!("due-{index:06}"),
+                value: vec![b't'; 96],
+                ttl_ms: 1,
+            },
+        });
+        assert!(response.status.ok, "due write {index}: {:?}", response.status);
+    }
+    if due > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let dumping = StorageManagerOptions {
         min_undumped_wal_bytes: 1,
@@ -1281,6 +1318,14 @@ fn what_a_writer_waits_during_each_stage_of_a_dumping_round() {
         // (`writer_stall_probe::set_phase`, test builds): which step of the dump holds the writer.
         for (phase, max_wait_us) in &stall.max_wait_us_by_phase {
             eprintln!("      W {label} phase {phase:<72} max wait {max_wait_us:>10} us");
+        }
+        for (sample, spent) in stall.longest_writes(3) {
+            let spent: Vec<String> = spent.iter().filter(|(_, us)| *us >= 1_000)
+                .map(|(name, us)| format!("{name}={us}")).collect();
+            eprintln!(
+                "      W {label} slow write at {} us waited {} us in: {}",
+                sample.started_us.saturating_sub(stall.round_start_us), sample.wait_us, spent.join(" | ")
+            );
         }
         // Every whole-shard walk of the round, by calling site: how many times it ran, its total and
         // its longest single walk. A walk under a guard holds that guard for its longest run.
