@@ -165,7 +165,7 @@ chunk nodes read the map from their first group and follow it. The launch file a
 
 ### MatrixObject
 
-The **MatrixObject cluster** block runs MatrixObject as it is, with its own metadata server, three
+The **MatrixObject cluster** block runs MatrixObject as it is, with its own three metadata servers, three
 chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
 same graph as the metaserver but does not use it; [the gap list](docs/metaserver-parity.md) says
 what moving its metadata there would take.

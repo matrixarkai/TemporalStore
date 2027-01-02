@@ -303,7 +303,7 @@
  "kind": "service",
  "provides": ["object"],
  "license": "Apache-2.0",
- "note": "MatrixObject with its own metadata server, three chunk servers and S3 gateway.",
+ "note": "MatrixObject with its own three metadata servers, three chunk servers and S3 gateway.",
  "run": {
    "binary": "matrixobject_cluster",
    "port": 19400,

@@ -45,7 +45,7 @@ jobs:
         run: |
           # The revision the engine's own MatrixObject dependency is pinned to.
           cargo install --git https://github.com/matrixarkai/MatrixObject --rev b15f67cf9198e50587d3ef67828292e719e29217 \
-            --debug --root "$RUNNER_TEMP/matrixobject" matrixobjectstore-rs \
+            --debug --features metadata-consensus --root "$RUNNER_TEMP/matrixobject" matrixobjectstore-rs \
             --bin metaserver --bin chunkserver --bin object_server --example star_catalog
           cp "$RUNNER_TEMP"/matrixobject/bin/{chunkserver,object_server,star_catalog} target/debug/
           cp "$RUNNER_TEMP"/matrixobject/bin/metaserver target/debug/

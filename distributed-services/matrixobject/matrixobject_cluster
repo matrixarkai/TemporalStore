@@ -5,7 +5,9 @@
 # scripts/cluster_gateway_bringup.sh. Beside this file: metaserver, chunkserver, object_server and
 # star_catalog, built from github.com/matrixarkai/MatrixObject.
 #
-# TS_MO_HOST, TS_MO_PORT (the gateway), TS_MO_DIR. The other four take TS_MO_PORT+20 to +23.
+# TS_MO_HOST, TS_MO_PORT (the gateway), TS_MO_DIR. The three metadata voters take TS_MO_PORT+20 to
+# +22 for requests and +23 to +25 among themselves; the chunk servers take +26 to +28. MatrixObject
+# publishes objects only through a metadata consensus group, so there is no one-server form.
 set -euo pipefail
 
 BIN="$(cd "$(dirname "$0")" && pwd)"
@@ -14,44 +16,60 @@ PORT="${TS_MO_PORT:-19400}"
 DIR="${TS_MO_DIR:-./matrixobject-run}"
 BUCKET="${TS_MO_BUCKET:-studio}"
 CAPACITY="${TS_MO_CAPACITY_BYTES:-1073741824}"
-META="$HOST:$((PORT + 20))"
-CHUNKS="$HOST:$((PORT + 21)),$HOST:$((PORT + 22)),$HOST:$((PORT + 23))"
-mkdir -p "$DIR/meta"
+META="$HOST:$((PORT + 20)),$HOST:$((PORT + 21)),$HOST:$((PORT + 22))"
+VOTERS="1@$HOST:$((PORT + 23)),2@$HOST:$((PORT + 24)),3@$HOST:$((PORT + 25))"
+CHUNKS="$HOST:$((PORT + 26)),$HOST:$((PORT + 27)),$HOST:$((PORT + 28))"
+mkdir -p "$DIR"
 
 children=()
 trap 'kill "${children[@]}" 2>/dev/null || true' EXIT
 trap 'exit 0' TERM INT
 
-start() {  # name VAR=value... binary
+spawn() {  # name VAR=value... binary
   local name=$1; shift
   env "$@" >"$DIR/$name.log" 2>&1 &
   children+=($!)
   echo $! >"$DIR/$name.pid"
-  for _ in $(seq 200); do
-    grep -q "listening on" "$DIR/$name.log" 2>/dev/null && return 0
-    sleep 0.1
+}
+
+listening() {  # name...
+  local name
+  for name in "$@"; do
+    for _ in $(seq 300); do
+      grep -q "listening on" "$DIR/$name.log" 2>/dev/null && continue 2
+      sleep 0.1
+    done
+    echo "$name did not start:" >&2
+    cat "$DIR/$name.log" >&2
+    exit 1
   done
-  echo "$name did not start:" >&2
-  cat "$DIR/$name.log" >&2
-  exit 1
 }
 
 # The group's members are fixed when the metadata is first written.
 [ -f "$DIR/catalog.bin" ] || "$BIN/star_catalog" "$DIR/catalog.bin" group-a "$CAPACITY" 65536 "$CHUNKS" \
   chunk-1,chunk-2,chunk-3
 
-start metadata MATRIXOBJECT_METASERVER_ADDR="$META" \
-  MATRIXOBJECT_METASERVER_CHUNK_GROUPS_FILE="$DIR/catalog.bin" \
-  MATRIXOBJECT_METASERVER_STATE_DIR="$DIR/meta" "$BIN/metaserver"
+for i in 1 2 3; do
+  mkdir -p "$DIR/meta$i"
+  spawn "meta$i" MATRIXOBJECT_METASERVER_ADDR="$HOST:$((PORT + 19 + i))" \
+    MATRIXOBJECT_METASERVER_RAFT_PEERS="$VOTERS" \
+    MATRIXOBJECT_METASERVER_RAFT_NODE_ID="$i" \
+    MATRIXOBJECT_METASERVER_RAFT_STATE_DIR="$DIR/meta$i" \
+    MATRIXOBJECT_METASERVER_RAFT_TIMEOUT_MS=3000 \
+    MATRIXOBJECT_METASERVER_CHUNK_GROUPS_FILE="$DIR/catalog.bin" "$BIN/metaserver"
+done
+listening meta1 meta2 meta3
 for i in 1 2 3; do
   mkdir -p "$DIR/chunk$i"
-  start "chunk$i" MATRIXOBJECT_REPLICA_ADDR="$HOST:$((PORT + 20 + i))" \
+  spawn "chunk$i" MATRIXOBJECT_REPLICA_ADDR="$HOST:$((PORT + 25 + i))" \
     MATRIXOBJECT_REPLICA_JOURNAL="$DIR/chunk$i/journal.wal" \
     MATRIXOBJECT_REPLICA_LOCAL_RECOVERY=peers \
     MATRIXOBJECT_REPLICA_CAPACITY_BYTES="$CAPACITY" \
     MATRIXOBJECT_CHUNK_NODE_ID="chunk-$i" \
     MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS="$META" "$BIN/chunkserver"
 done
-start gateway MATRIXOBJECT_HTTP_ADDR="$HOST:$PORT" MATRIXOBJECT_BUCKET="$BUCKET" \
-  MATRIXOBJECT_CLUSTER_META="$META" "$BIN/object_server"
+listening chunk1 chunk2 chunk3
+spawn gateway MATRIXOBJECT_HTTP_ADDR="$HOST:$PORT" MATRIXOBJECT_BUCKET="$BUCKET" \
+  MATRIXOBJECT_CLUSTER_META="$META" MATRIXOBJECT_CLUSTER_META_GROUP=1 "$BIN/object_server"
+listening gateway
 wait
