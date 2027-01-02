@@ -2467,12 +2467,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "ts-chunk-node"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "tsstudio-server"
 version = "0.1.0"
 dependencies = [
  "axum",
  "getrandom 0.2.17",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "temporal-service-local",

@@ -342,6 +342,49 @@ impl MetaRaftCluster {
         }
     }
 
+    pub fn documents(&self) -> crate::meta::DocumentsResponse {
+        self.read_meta().map_or_else(
+            |status| crate::meta::DocumentsResponse { status, documents: Default::default(), partition: Default::default() },
+            |meta| meta.documents(),
+        )
+    }
+
+    pub fn put_document(&self, request: crate::meta::PutDocumentRequest) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::PutDocument(request)),
+        }
+    }
+
+    /// The state a target group installs to take over these namespaces.
+    pub fn namespace_move_slice(
+        &self,
+        request: crate::meta::NamespaceMoveRequest,
+    ) -> crate::meta::NamespaceMoveSliceResponse {
+        match self.export_meta_snapshot() {
+            Ok(snapshot) => SingleNodeMeta::slice_for_move(snapshot, &request),
+            Err(err) => crate::meta::NamespaceMoveSliceResponse {
+                status: Status::error("raft_error", err.to_string()),
+                snapshot: None,
+                servers: Vec::new(),
+            },
+        }
+    }
+
+    pub fn release_namespaces(
+        &self,
+        request: crate::meta::ReleaseNamespacesRequest,
+    ) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::ReleaseNamespaces(request)),
+        }
+    }
+
+    pub fn set_document_partition(&self, request: crate::meta::SetDocumentPartitionRequest) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::SetDocumentPartition(request)),
+        }
+    }
+
     pub fn topology_events(
         &self,
         request: crate::meta::TopologyEventsRequest,

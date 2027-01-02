@@ -46,15 +46,25 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
         let copies = node["count"].as_u64().filter(|n| (1..=MAX_COUNT).contains(n))
             .ok_or_else(|| fail(format!("count is from 1 to {MAX_COUNT}")))?;
         if copies > 1 {
-            if own["kind"] == "option" {
-                return Err(fail("an option has no copies of its own".into()));
+            if own["kind"] == "option" || own["kind"] == "data" {
+                return Err(fail("only a service has copies of its own".into()));
             }
             clean["count"] = json!(copies);
         }
     }
     if !node["settings"].is_null() {
         let given = node["settings"].as_object().ok_or_else(|| fail("settings is an object".into()))?;
-        for (key, value) in given {
+        for (key, value) in given.iter().filter(|_| own["kind"] == "data") {
+            let declared = own["policy"].get(key)
+                .ok_or_else(|| fail(format!("{} has no setting {key}", text(&node["block"]))))?;
+            let same = declared.is_u64() && value.is_u64() || declared.is_boolean() && value.is_boolean()
+                || declared.is_string() && value.as_str().is_some_and(|v| !v.is_empty() && v.len() <= 40
+                    && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)));
+            if !same {
+                return Err(fail(format!("{key} takes a value like {declared}")));
+            }
+        }
+        for (key, value) in given.iter().filter(|_| own["kind"] != "data") {
             let declared = own["settings"].as_array().into_iter().flatten().find(|s| s["name"] == key.as_str())
                 .ok_or_else(|| fail(format!("{} has no setting {key}", text(&node["block"]))))?;
             setting_text(declared, value).map_err(|why| fail(format!("{key} {why}")))?;
@@ -67,8 +77,12 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
         let mut named: Vec<&str> = node["hosts"].as_array()
             .and_then(|all| all.iter().map(Value::as_str).collect())
             .ok_or_else(|| fail("hosts is a list of host names".into()))?;
-        if own["kind"] == "option" && !named.is_empty() {
-            return Err(fail("an option runs where the blocks using it run".into()));
+        if (own["kind"] == "option" || own["kind"] == "data") && !named.is_empty() {
+            return Err(fail(if own["kind"] == "data" {
+                "data is placed by what holds it".into()
+            } else {
+                "an option runs where the blocks using it run".into()
+            }));
         }
         named.sort_unstable();
         named.dedup();
@@ -144,16 +158,25 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
                                              text(&node["name"]))));
         }
     }
+    let is_data = |node: &Value| manifest(catalog, node).is_some_and(|m| m["kind"] == "data");
     for node in &clean {
         let own = manifest(catalog, node).expect("checked above");
         let name = text(&node["name"]);
+        // Data is only placed if something in the graph stores that kind of data.
+        if is_data(node) && !clean.iter().any(|n| manifest(catalog, n)
+            .is_some_and(|m| list(&m["holds"]).any(|held| node["block"] == held))) {
+            return Err(Fail::invalid(format!("{name}: nothing in the graph holds {}", text(&node["block"]))));
+        }
         if let Some(least) = own["min_members"].as_u64() {
-            let members: u64 = clean.iter().filter(|n| list(&n["uses"]).any(|u| u == name)).map(count).sum();
+            let members: u64 = clean.iter()
+                .filter(|n| !is_data(n) && list(&n["uses"]).any(|u| u == name)).map(count).sum();
             if members < least {
-                return Err(Fail::invalid(format!("{name} needs at least {least} data nodes using it")));
+                return Err(Fail::invalid(format!("{name} needs at least {least} copies using it")));
             }
         }
-        if let Some(most) = own["max_instances"].as_u64() {
+        // Copies that replicate each other are one instance, so the limit is not theirs.
+        let replicated = replication(node, &clean, catalog).is_some();
+        if let Some(most) = own["max_instances"].as_u64().filter(|_| !replicated) {
             if clean.iter().filter(|n| n["block"] == node["block"]).map(count).sum::<u64>() > most {
                 return Err(Fail::invalid(format!("at most {most} of {}", text(&node["block"]))));
             }
@@ -199,12 +222,42 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
                 }
             }
         }
-        if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false) {
+        if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false && m["kind"] != "data") {
             let text = format!("{name} is planned only. {}", text(&found["note"]));
             changes.push(json!({"level": "compatible", "text": text}));
         }
     }
+    for change in &mut changes {
+        let words = text(&change["text"]);
+        let name = words.split([' ', ':']).next().unwrap_or_default();
+        if let Some(cost) = cost(name, before, after, catalog) {
+            change["cost"] = cost.into();
+        }
+    }
     changes
+}
+
+/// What applying a change to one node takes: processes to start, restart or stop. Data has none of
+/// its own, because whatever holds it moves it while running.
+fn cost(name: &str, before: &[Value], after: &[Value], catalog: &[Value]) -> Option<String> {
+    let find = |nodes: &[Value]| nodes.iter().find(|n| n["name"] == name).cloned();
+    let (old, new) = (find(before), find(after));
+    let (verb, node, nodes) = match (&old, &new) {
+        (_, None) => ("stops", old.as_ref()?, before),
+        (None, Some(node)) => ("starts", node, after),
+        (Some(_), Some(node)) => ("restarts", node, after),
+    };
+    let own = manifest(catalog, node)?;
+    let copies = |n: &Value| n["count"].as_u64().unwrap_or(1);
+    let processes: u64 = match own["kind"].as_str()? {
+        "data" => return Some("no process changes".into()),
+        _ if own["runnable"] != true => return None,
+        // A module has no process of its own: its users are the ones touched.
+        "option" => nodes.iter().filter(|n| list(&n["uses"]).any(|used| used == name)
+            && manifest(catalog, n).is_some_and(|m| m["kind"] != "data")).map(copies).sum(),
+        _ => copies(node),
+    };
+    Some(format!("{verb} {processes} {}", if processes == 1 { "process" } else { "processes" }))
 }
 
 /// Nodes with each one after everything it uses; a node in a circle is left out.
@@ -232,6 +285,12 @@ struct Process<'a> {
     host: String,
     address: String,
     zone: String,
+}
+
+/// The module that replicates a node's copies, if one is wired to it.
+fn replication<'a>(node: &Value, nodes: &[Value], catalog: &'a [Value]) -> Option<&'a Value> {
+    list(&node["uses"]).find_map(|used| nodes.iter().find(|n| n["name"] == used)
+        .and_then(|n| manifest(catalog, n)).filter(|m| m["quorum"] == true))
 }
 
 /// The replication group a node's copies belong to: what they have to be spread across.
@@ -275,6 +334,29 @@ fn processes<'a>(nodes: &'a [Value], hosts: &[Value], catalog: &'a [Value], stud
     found
 }
 
+/// Every setting of every node with the value it will have: the node's own, or the block's default.
+pub fn filled(nodes: &[Value]) -> Value {
+    let catalog = catalog();
+    let mut found = serde_json::Map::new();
+    for node in nodes {
+        let Some(own) = manifest(catalog, node) else { continue };
+        let mut values = serde_json::Map::new();
+        for setting in own["settings"].as_array().into_iter().flatten() {
+            values.insert(text(&setting["name"]).into(), setting["default"].clone());
+        }
+        for (name, value) in own["policy"].as_object().into_iter().flatten() {
+            values.insert(name.clone(), value.clone());
+        }
+        for (name, value) in node["settings"].as_object().into_iter().flatten() {
+            values.insert(name.clone(), value.clone());
+        }
+        if !values.is_empty() {
+            found.insert(text(&node["name"]).into(), values.into());
+        }
+    }
+    found.into()
+}
+
 /// Where each copy runs.
 pub fn placement(nodes: &[Value], hosts: &[Value]) -> Value {
     let placed: Vec<Value> = processes(nodes, hosts, catalog(), 0)
@@ -305,7 +387,7 @@ pub fn findings(nodes: &[Value], hosts: &[Value]) -> Vec<String> {
     }
     // A manifest that writes out the loopback address cannot be reached from another host.
     for process in processes.iter().filter(|p| p.address != "127.0.0.1") {
-        let fixed = ["env", "gives", "args"].iter().any(|key| process.manifest[*key].to_string().contains("127.0.0.1"));
+        let fixed = ["env", "gives", "for_users", "args"].iter().any(|key| process.manifest[*key].to_string().contains("127.0.0.1"));
         if fixed {
             let block = text(&process.manifest["block"]);
             let text = format!("{}: the {block} manifest writes 127.0.0.1; use {{host}} to run it on {}",
@@ -340,8 +422,9 @@ pub fn moves(before: &[Value], old_hosts: &[Value], after: &[Value], new_hosts: 
 }
 
 /// One variable as a shell word. The manifest check leaves only {dir} and {secret} needing quotes.
-fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str) -> String {
-    let value = fill(template, process, member, peers, &process.address, process.port);
+fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str, endpoints: &str) -> String {
+    let value = fill(template, process, member, peers, &process.address, process.port)
+        .replace("{endpoints}", endpoints);
     if value.contains('$') { format!("{name}=\"{value}\"") } else { format!("{name}={value}") }
 }
 
@@ -372,7 +455,7 @@ fn linked(user: &Value, provider: &Value) -> bool {
 fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalog: &[Value]) -> Vec<String> {
     let mut env = Vec::new();
     for (name, value) in process.manifest["env"].as_object().into_iter().flatten() {
-        env.push(assignment(name, text(value), process, 1, ""));
+        env.push(assignment(name, text(value), process, 1, "", ""));
     }
     for used in list(&process.node["uses"]) {
         let Some(node) = nodes.iter().find(|n| n["name"] == used) else { continue };
@@ -387,9 +470,17 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
         // A provider with a port of its own gives its address; an option has none.
         // With several copies, one on the same host is preferred, then the first.
         let source = source(process, used, processes).unwrap_or(process);
-        for (name, value) in provider["gives"].as_object().into_iter().flatten() {
+        // A replicated provider is reached through any of its copies, so its module says what users
+        // are given.
+        let given = replication(node, nodes, catalog).map(|m| &m["for_users"]).filter(|v| v.is_object())
+            .unwrap_or(&provider["gives"]);
+        let endpoints: Vec<String> = processes.iter()
+            .filter(|p| p.node["name"] == used)
+            .map(|p| format!("{}:{}", p.address, p.port))
+            .collect();
+        for (name, value) in given.as_object().into_iter().flatten() {
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
-                                member, &peers.join(",")));
+                                member, &peers.join(","), &endpoints.join(",")));
         }
         // What this block asked to be told about a capability, filled with the provider's address.
         if provider["kind"] != "option" {
@@ -557,12 +648,54 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value], host: &str,
         out.push_str(line.trim_end());
         out.push('\n');
     }
+    // The metadata service keeps the graph it was started from, so it survives losing Studio.
+    let metadata: Vec<&Process> = processes.iter()
+        .filter(|p| list(&p.manifest["provides"]).any(|c| c == "metadata"))
+        .collect();
+    if metadata.first().is_some_and(|first| first.host == host) {
+        let admin = if out.contains("TS_META_ADMIN_TOKEN=") { "$RAFT_TOKEN" } else { "" };
+        let addresses: Vec<String> = metadata.iter().map(|p| format!("{}:{}", p.address, p.port)).collect();
+        out.push_str(&store_graph(nodes, admin, &addresses));
+    }
     out.push_str("\necho \"Stop with: kill \\$(cat $RUN/*.pid)\"\n");
     if !containers.is_empty() {
         let shared = if network { "; docker network rm studio" } else { "" };
         out.push_str(&format!("echo \"and: docker rm -f {}{shared}\"\n", containers.join(" ")));
     }
     out
+}
+
+/// Shell that writes the graph's nodes to the metadata service as the document `studio-graph`. Only
+/// the leader takes the write, and a write names the version it replaces, which a refusal tells.
+/// A metadata service without documents is warned about, not a failure.
+fn store_graph(nodes: &[Value], admin: &str, addresses: &[String]) -> String {
+    let body = json!({"infrastructure": nodes}).to_string();
+    let request = json!({"name": "studio-graph", "body": body}).to_string();
+    // The closing brace is printed after the version.
+    let open = &request[..request.len() - 1];
+    format!(r#"
+GRAPH=$(cat <<'STUDIO_GRAPH'
+{open}
+STUDIO_GRAPH
+)
+ADMIN="{admin}"
+store_graph() {{  # address...
+  local version=0 address answer
+  for _ in $(seq 20); do
+    for address in "$@"; do
+      answer=$(printf '%s,"if_version":%s}}' "$GRAPH" "$version" | curl -fsS ${{ADMIN:+-H "Authorization: Bearer $ADMIN"}} \
+        -H 'Content-Type: application/json' --data-binary @- "http://$address/meta/documents" 2>/dev/null) || continue
+      case $answer in
+        *'"ok":true'*) echo "graph stored in the metaserver"; return ;;
+        *'at version '*) version=$(printf '%s' "$answer" | grep -o 'at version [0-9]*' | grep -o '[0-9]*') ;;
+      esac
+    done
+    sleep 1
+  done
+  echo "the graph was not stored in the metaserver" >&2
+}}
+store_graph {addresses}
+"#, addresses = addresses.join(" "))
 }
 
 fn scrape_config(processes: &[Process], studio_port: u16) -> String {
@@ -638,7 +771,7 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
         .iter()
         .filter_map(|node| {
             let reason = match manifest(catalog, node) {
-                Some(found) if found["runnable"] != false => return None,
+                Some(found) if found["runnable"] != false || found["kind"] == "data" => return None,
                 Some(found) => found["note"].clone(),
                 None => json!("Its manifest is not loaded."),
             };
