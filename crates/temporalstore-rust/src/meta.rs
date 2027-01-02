@@ -7450,7 +7450,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
 
     #[test]
     fn a_document_is_replaced_only_by_a_writer_who_saw_it_and_survives_a_snapshot() {
-        let meta = SingleNodeMeta::new();
+        let meta = SingleNodeMeta::default();
         let put = |name: &str, body: &str, if_version| {
             meta.put_document(PutDocumentRequest { name: name.into(), body: body.into(), if_version }).status
         };
@@ -7460,7 +7460,7 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         assert_eq!(put("no spaces", "x", 0).code, "invalid_argument");
         assert_eq!(put("big", &"x".repeat(DOCUMENT_BODY_MAX + 1), 0).code, "invalid_argument");
 
-        let restored = SingleNodeMeta::new();
+        let restored = SingleNodeMeta::default();
         assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
         assert_eq!(restored.documents().documents["graph"], StoredDocument { body: "two".into(), version: 2 });
 
