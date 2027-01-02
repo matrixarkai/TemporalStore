@@ -168,7 +168,9 @@ chunk nodes read the map from their first group and follow it. The launch file a
 The **MatrixObject cluster** block runs MatrixObject as it is, with its own three metadata servers, three
 chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
 same graph as the metaserver but does not use it; [the gap list](docs/metaserver-parity.md) says
-what moving its metadata there would take.
+what moving its metadata there would take. Stored objects stay readable when one chunk server is
+lost, but in this setup new writes are then refused (`root placement could not satisfy replica
+count`); the cause has not been established.
 
 ### Data
 

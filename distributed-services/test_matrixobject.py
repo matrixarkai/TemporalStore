@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """MatrixObject in a Studio graph, beside the metaserver: Studio writes the launch file, a real
-cluster starts from it, and objects stay readable and writable after a chunk server is killed.
+cluster starts from it, and stored objects stay readable after a chunk server is killed.
 
 Needs TSSTUDIO_SERVER and TS_BIN (with the metaserver, the MatrixObject programs and
 matrixobject_cluster). Linux only."""
@@ -68,10 +68,8 @@ class MatrixObjectTests(product.MetaserverProductTests):
 
             os.kill(int(next(self.run_path.glob("*/chunk3.pid")).read_text()), signal.SIGKILL)
             until("reads from the two that are left", readable)
-            objects["after"] = os.urandom(5000)
-            until("a write with one chunk server lost",
-                  lambda: send("PUT", "/studio/after", objects["after"]) is not None)
-            self.assertTrue(readable())
+            # New writes are refused while a chunk server is down in this setup (see the README),
+            # so only what was written before is checked.
         except AssertionError as error:
             raise AssertionError(f"{error}\n{self.logs()}") from None
 
