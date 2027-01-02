@@ -111,6 +111,7 @@ impl SingleNodeMeta {
             reserved_names: snapshot.reserved_names,
             documents: snapshot.documents,
             document_partition: snapshot.document_partition,
+            moved_servers: snapshot.moved_servers,
             // Derived from the tables above rather than carried in the
             // snapshot, so a snapshot written before this existed still
             // restores with an index rather than an empty one.
@@ -210,6 +211,7 @@ impl MetaSnapshot {
             reserved_names: state.reserved_names.clone(),
             documents: state.documents.clone(),
             document_partition: state.document_partition.clone(),
+            moved_servers: state.moved_servers.clone(),
         }
     }
 }
