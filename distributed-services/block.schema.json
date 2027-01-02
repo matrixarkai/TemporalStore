@@ -1,32 +1,57 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "TemporalStore Studio block manifest",
-  "description": "One service or module that can be placed on the graph. Studio applies these rules and a few more (server/src/manifest.rs) when it loads a file.",
+  "description": "One service or module that can be placed on the graph, in version 3 of the format. Studio applies these rules and a few more (server/src/manifest.rs) when it loads a file.",
   "type": "object",
   "additionalProperties": false,
   "patternProperties": {
     "^x-[a-z][a-z0-9-]{0,31}$": {"description": "The author's own. Studio keeps it and never acts on it."}
   },
-  "required": [
-    "block",
-    "title",
-    "kind",
-    "provides",
-    "runnable"
-  ],
+  "required": ["schema", "block", "title", "kind"],
   "properties": {
-    "version": {"type": "string", "pattern": "^[A-Za-z0-9.+-]{1,20}$", "description": "The block's own version."},
-    "labels": {
-      "type": "object",
-      "maxProperties": 16,
-      "propertyNames": {"pattern": "^[a-z][a-z0-9-]{0,31}$"},
-      "additionalProperties": {"type": "string", "maxLength": 120}
+    "schema": {"const": 3, "description": "Version of this format. Files in versions 1 and 2 still load."},
+    "block": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+    "title": {"type": "string", "pattern": "^[A-Za-z0-9 ._-]{1,40}$"},
+    "kind": {
+      "enum": ["service", "module", "data"],
+      "description": "A service runs on its own; a module is part of the process that uses it."
     },
-    "args": {
+    "provides": {
       "type": "array",
-      "maxItems": 32,
-      "items": {"type": "string", "maxLength": 200},
-      "description": "Arguments for the binary or the image. Placeholders such as {port} are filled in."
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+      "description": "The port type other blocks wire to."
+    },
+    "requires": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+      "description": "Port types it cannot run without."
+    },
+    "accepts": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+      "description": "Port types it can use."
+    },
+    "holds": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+      "description": "Kinds of data it stores. A data block on the graph must be held by some block on it."
+    },
+    "keys": {"enum": ["hash-range", "hash-slot", "listed"], "description": "For data: how a key finds its unit."},
+    "fields": {"type": "object", "additionalProperties": {"enum": ["string", "integer", "boolean", "size", "duration"]}, "description": "For data: what is kept on each unit."},
+    "load": {"type": "object", "additionalProperties": {"enum": ["string", "integer", "boolean", "size", "duration"]}, "description": "For data: the numbers a node reports for each unit."},
+    "for_users": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},
+      "additionalProperties": {"type": "string"},
+      "description": "On a module that replicates its host: what users of the host get instead of its gives."
+    },
+    "gives": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},
+      "additionalProperties": {"type": "string"},
+      "description": "Variables set on every block that uses this one."
     },
     "binds": {
       "type": "object",
@@ -37,28 +62,40 @@
         "additionalProperties": {"type": "string", "maxLength": 200}
       }
     },
-    "schema": {
-      "enum": [1, 2],
-      "description": "Version of this format."
+    "version": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9.+-]{1,20}$",
+      "description": "The block's own version."
     },
+    "license": {"type": "string"},
+    "note": {"type": "string", "maxLength": 200},
+    "planned": {"type": "boolean", "description": "True draws a block that could start as planned only."},
     "settings": {
-      "type": "array",
-      "maxItems": 32,
-      "description": "What a node on the graph may change. Every one has a default.",
-      "items": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+      "description": "What a node on the graph may change, by name. Every one has a default.",
+      "additionalProperties": {"anyOf": [{"type": ["integer", "boolean", "string"], "description": "A data block's policy value."}, {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "type"],
+        "required": ["type"],
         "oneOf": [{"required": ["env"]}, {"required": ["arg"]}],
         "properties": {
-          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
           "arg": {"type": "string", "pattern": "^-[A-Za-z0-9_-]+$"},
           "type": {"enum": ["integer", "boolean", "string", "duration", "size"]},
-          "values": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"}},
+          "values": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"}
+          },
           "unit": {"enum": ["ms", "s"]},
           "required": {"type": "boolean"},
-          "secret": {"type": "boolean", "description": "The node gives the name of a variable, never the value."},
+          "secret": {
+            "type": "boolean",
+            "description": "The node gives the name of a variable, never the value."
+          },
           "advanced": {"type": "boolean"},
           "deprecated": {"type": "string", "maxLength": 120},
           "default": {"type": ["integer", "boolean", "string"]},
@@ -66,208 +103,100 @@
           "max": {"type": "integer", "minimum": 0},
           "about": {"type": "string", "maxLength": 120}
         }
-      }
+      }]}
     },
-    "block": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,31}$"
-    },
-    "title": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9 ._-]{1,40}$"
-    },
-    "kind": {
-      "enum": [
-        "process",
-        "option",
-        "external"
-      ]
-    },
-    "provides": {
-      "anyOf": [
-        {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
-        {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}}
-      ],
-      "description": "The port type other blocks wire to."
-    },
-    "requires": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9-]{0,31}$"
-      },
-      "description": "Port types it cannot run without."
-    },
-    "accepts": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9-]{0,31}$"
-      },
-      "description": "Port types it can use."
-    },
-    "runnable": {
-      "type": "boolean",
-      "description": "False draws the block as planned only."
-    },
-    "note": {
-      "type": "string",
-      "maxLength": 200
-    },
-    "license": {
-      "type": "string"
-    },
-    "binary": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]+$",
-      "description": "For a process."
-    },
-    "image": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9./_:-]*$",
-      "description": "For a container."
-    },
-    "port": {
-      "type": "integer",
-      "minimum": 1024,
-      "maximum": 55000
-    },
-    "container_port": {
-      "type": "integer",
-      "minimum": 1024,
-      "maximum": 65535
-    },
-    "health": {
-      "type": "string",
-      "description": "A path that answers 200, or tcp."
-    },
-    "metrics": {
-      "type": "string",
-      "pattern": "^/[A-Za-z0-9/_-]*$"
-    },
-    "env": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[A-Z][A-Z0-9_]*$"
-      },
-      "additionalProperties": {
-        "type": "string"
-      }
-    },
-    "gives": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[A-Z][A-Z0-9_]*$"
-      },
-      "additionalProperties": {
-        "type": "string"
-      },
-      "description": "Variables set on every block that uses this one."
-    },
-    "min_members": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 32
-    },
-    "quorum": {
-      "type": "boolean",
-      "description": "The members need a majority to write, so Studio spreads them across zones and reports a zone or host whose loss would stop them. On an option the members are the blocks that use it; otherwise the copies of the block."
-    },
-    "max_instances": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 32
-    },
-    "protocol": {
-      "enum": [
-        "http",
-        "grpc",
-        "resp",
-        "kafka",
-        "tcp"
-      ]
-    },
-    "routes": {
-      "type": "array",
-      "maxItems": 32,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "name",
-          "method",
-          "path"
-        ],
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$"
-          },
-          "method": {
-            "enum": [
-              "GET",
-              "POST",
-              "PUT",
-              "DELETE"
-            ]
-          },
-          "path": {
-            "type": "string",
-            "pattern": "^/[A-Za-z0-9/_-]*$"
-          },
-          "about": {
-            "type": "string",
-            "maxLength": 120
-          }
-        }
-      }
-    },
-    "events": {
-      "type": "array",
-      "maxItems": 32,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "name"
-        ],
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$"
-          },
-          "about": {
-            "type": "string",
-            "maxLength": 120
-          }
-        }
-      }
-    },
-    "tenancy": {
-      "enum": [
-        "none",
-        "namespace",
-        "tenant"
-      ],
-      "description": "How far callers are kept apart. none means they are not."
-    },
-    "guarantees": {
+    "run": {
       "type": "object",
       "additionalProperties": false,
+      "description": "How a service is started. A service without a binary or an image is planned only.",
       "properties": {
-        "durability": {
-          "enum": [
-            "none",
-            "disk",
-            "replicated"
-          ]
+        "binary": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "For a process."},
+        "image": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9./_:-]*$",
+          "description": "For a container."
         },
-        "ordering": {
-          "enum": [
-            "none",
-            "per-key",
-            "per-partition"
-          ]
+        "port": {"type": "integer", "minimum": 1024, "maximum": 55000},
+        "container_port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "protocol": {"enum": ["http", "grpc", "resp", "kafka", "tcp"]},
+        "health": {"type": "string", "description": "A path that answers 200, or tcp."},
+        "metrics": {"type": "string", "pattern": "^/[A-Za-z0-9/_-]*$"},
+        "routes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "method", "path"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "method": {"enum": ["GET", "POST", "PUT", "DELETE"]},
+              "path": {"type": "string", "pattern": "^/[A-Za-z0-9/_-]*$"},
+              "about": {"type": "string", "maxLength": 120}
+            }
+          }
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "about": {"type": "string", "maxLength": 120}
+            }
+          }
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},
+          "additionalProperties": {"type": "string"}
+        },
+        "args": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 200},
+          "description": "Arguments for the binary or the image. Placeholders such as {port} are filled in."
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How many may or must be wired together.",
+      "properties": {
+        "min_members": {"type": "integer", "minimum": 1, "maximum": 32},
+        "max_instances": {"type": "integer", "minimum": 1, "maximum": 32},
+        "quorum": {
+          "type": "boolean",
+          "description": "The members need a majority to write, so Studio spreads them across zones and reports a zone or host whose loss would stop them. On an option the members are the blocks that use it; otherwise the copies of the block."
+        }
+      }
+    },
+    "traits": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "What the block says about itself. Studio shows it and does not enforce it.",
+      "properties": {
+        "tenancy": {
+          "enum": ["none", "namespace", "tenant"],
+          "description": "How far callers are kept apart. none means they are not."
+        },
+        "guarantees": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "durability": {"enum": ["none", "disk", "replicated"]},
+            "ordering": {"enum": ["none", "per-key", "per-partition"]}
+          }
+        },
+        "labels": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {"pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "additionalProperties": {"type": "string", "maxLength": 120}
         }
       }
     }

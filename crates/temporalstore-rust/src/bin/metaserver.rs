@@ -2661,6 +2661,19 @@ fn handle(
                 backend_call!(meta, drop_namespace, req)
             })
         }
+        ("GET", "/meta/documents") => json_response(200, &backend_call!(meta, documents)),
+        ("POST", "/meta/documents") => parse_or(&request.body, |req: temporalstore_rust::meta::PutDocumentRequest| {
+            backend_call!(meta, put_document, req)
+        }),
+        ("POST", "/meta/namespace_move/slice") => parse_or(&request.body, |req: temporalstore_rust::meta::NamespaceMoveRequest| {
+            backend_call!(meta, namespace_move_slice, req)
+        }),
+        ("POST", "/meta/namespace_move/release") => parse_or(&request.body, |req: temporalstore_rust::meta::ReleaseNamespacesRequest| {
+            backend_call!(meta, release_namespaces, req)
+        }),
+        ("POST", "/meta/document_partition") => parse_or(&request.body, |req: temporalstore_rust::meta::SetDocumentPartitionRequest| {
+            backend_call!(meta, set_document_partition, req)
+        }),
         ("GET", "/meta/reserved_names") => {
             json_response(200, &backend_call!(meta, reserved_names))
         }

@@ -305,6 +305,7 @@ impl Store {
         run(&db, "DELETE FROM graph_plans WHERE rowid <= (SELECT MAX(rowid) FROM graph_plans) - ?",
             &[&KEPT_PLANS])?;
         let (nodes, hosts) = after_applying(&db, &clean)?;
+        result["values"] = infrastructure::filled(&nodes);
         if !hosts.is_empty() {
             result["placement"] = infrastructure::placement(&nodes, &hosts);
             result["findings"] = json!(infrastructure::findings(&nodes, &hosts));
@@ -351,7 +352,9 @@ impl Store {
         write(&transaction, &document)?;
         let applied = revision(&transaction)?;
         run(&transaction, "UPDATE graph_plans SET applied=? WHERE id=?", &[&applied, &id])?;
-        audit(&transaction, "graph.apply", json!({"plan_id": id, "revision": applied}))?;
+        // The values are kept with the record: a block's defaults may differ later.
+        let values = infrastructure::filled(&stored_nodes(&transaction)?);
+        audit(&transaction, "graph.apply", json!({"plan_id": id, "revision": applied, "values": values}))?;
         transaction.commit()?;
         Ok(applied)
     }
