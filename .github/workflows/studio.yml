@@ -1,0 +1,57 @@
+name: Studio
+
+on:
+  pull_request:
+    paths:
+      - 'distributed-services/**'
+      - '.github/workflows/studio.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'distributed-services/**'
+      - '.github/workflows/studio.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Studio server and console tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - name: Install build dependencies
+        run: |
+          # `raft-proto`'s build script runs prost-build, which shells out to `protoc`
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+      - name: Server unit tests
+        run: cargo test --locked -p tsstudio-server -p ts-chunk-node
+      - name: Build the server and the runtime
+        run: cargo build --release --locked -p temporal-service-local -p tsstudio-server
+      - name: Platform and graph tests against the server
+        working-directory: distributed-services
+        run: |
+          TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" \
+            python3 -m unittest -v test_platform test_developer test_tenancy test_graph_deploy
+      - name: Build the metaserver and the data node
+        run: |
+          cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
+          cargo build --locked -p ts-chunk-node
+      - name: Build MatrixObject
+        run: |
+          # The revision the engine's own MatrixObject dependency is pinned to.
+          cargo install --git https://github.com/matrixarkai/MatrixObject --rev b15f67cf9198e50587d3ef67828292e719e29217 \
+            --debug --features metadata-consensus --root "$RUNNER_TEMP/matrixobject" matrixobjectstore-rs \
+            --bin metaserver --bin chunkserver --bin object_server --example star_catalog
+          cp "$RUNNER_TEMP"/matrixobject/bin/{chunkserver,object_server,star_catalog} target/debug/
+          cp "$RUNNER_TEMP"/matrixobject/bin/metaserver target/debug/
+          install -m 755 distributed-services/matrixobject/matrixobject_cluster target/debug/
+      - name: Three metaservers survive losing their leader
+        working-directory: distributed-services
+        run: |
+          TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
+            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject test_move_namespaces test_temporalstore_graph
