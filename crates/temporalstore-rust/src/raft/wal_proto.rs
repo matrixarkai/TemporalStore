@@ -493,7 +493,7 @@ fn installed_snapshot_from_proto(snapshot: v1::WalInstalledSnapshot) -> io::Resu
             .into_iter()
             .map(entry_from_proto)
             .collect::<io::Result<Vec<_>>>()?,
-        state_image,
+        state_image: state_image.map(Into::into),
         state_image_externalized: snapshot.state_image_externalized,
         membership: snapshot.membership.map(|membership| RaftSnapshotMembership {
             voters: membership.voters,
@@ -1950,7 +1950,7 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
                     end_routing_bucket: 20,
                 }),
                 log_tail: vec![vec![1, 2, 3], vec![4]],
-            }),
+            }.into()),
             state_image_externalized: true,
             membership: Some(RaftSnapshotMembership {
                 voters: vec![1, 2, 3],

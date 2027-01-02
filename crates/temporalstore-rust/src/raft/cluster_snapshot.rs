@@ -322,7 +322,7 @@ impl RaftCluster {
             // An image snapshot carries no entries, so this is the only chunk and it is the
             // only thing that will ever want the image. TAKE it: cloning here duplicated the
             // whole shard for the length of this call, on the send side of every install.
-            let state_image = snapshot.state_image.take();
+            let state_image = snapshot.state_image.take().map(SharedStateImage::into_image);
             chunks.push(InstallSnapshotChunkRequest {
                 rpc: None,
                 shard_id: snapshot.shard_id,
@@ -522,7 +522,7 @@ impl RaftCluster {
                 last_included_index: request.last_included_index,
                 external_snapshot_ref: None,
                 entries,
-                state_image,
+                state_image: state_image.map(Into::into),
                 state_image_externalized: false,
                 membership: pending.membership,
             },
@@ -854,7 +854,7 @@ impl RaftCluster {
             last_included_index: watermark,
             external_snapshot_ref: None,
             entries: Vec::new(),
-            state_image: Some(image),
+            state_image: Some(image.into()),
             state_image_externalized: false,
             membership: None,
         };
@@ -1919,7 +1919,7 @@ fn state_image_snapshot_at(
         last_included_index: watermark,
         external_snapshot_ref: None,
         entries: Vec::new(),
-        state_image: Some(image),
+        state_image: Some(image.into()),
         state_image_externalized: false,
         membership: None,
     }

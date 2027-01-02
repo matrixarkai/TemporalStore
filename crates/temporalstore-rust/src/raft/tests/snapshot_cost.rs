@@ -400,17 +400,11 @@ fn a_routine_snapshot_rebuilds_no_engine_under_the_cluster_write_guard() {
              guard: {} of {} bytes",
             counts.slab_install_bytes_under_guard, counts.slab_install_bytes
         );
-        // A copy of the image is as pure a function of the snapshot as the engine is, so it is
-        // made off the guard for the same reason. With this row the guard-held install work is
-        // zero rather than merely smaller.
-        assert!(
-            counts.image_clone_bytes > 0,
-            "vacuity floor: no image was copied at all, so the zero below audits nothing"
-        );
+        // Every node that installs holds the same image by reference, so none is copied.
         assert_eq!(
-            counts.image_clone_bytes_under_guard, 0,
-            "no copy of the shard image may be made under the cluster write guard: {} of {} bytes",
-            counts.image_clone_bytes_under_guard, counts.image_clone_bytes
+            counts.image_clone_bytes, 0,
+            "a routine snapshot must copy no image: {} bytes",
+            counts.image_clone_bytes
         );
         rows.push((records, fixture, counts));
     }
@@ -499,16 +493,10 @@ fn the_last_install_takes_the_image_instead_of_copying_it() {
         counts.engine_rebuilds
     );
     assert_eq!(
-        counts.image_clones,
-        counts.engine_rebuilds - 1,
-        "n installs must cost n-1 copies of the image, not n: {} copies for {} installs",
+        counts.image_clones, 0,
+        "installs share the image: {} copies for {} installs",
         counts.image_clones,
         counts.engine_rebuilds
-    );
-    assert_eq!(
-        counts.image_clone_bytes_under_guard, 0,
-        "and none of those n-1 copies may be made under the cluster write guard: {} of {} bytes",
-        counts.image_clone_bytes_under_guard, counts.image_clone_bytes
     );
     // The direction that matters. This check can only fail one way -- a copy too MANY -- because
     // a path that lost the image would also copy less; so the image is read back out of every
@@ -690,7 +678,7 @@ fn a_cloned_state_image_equals_its_source() {
         image.slabs.len()
     );
     snapshot_probe::reset();
-    let copy = image.clone();
+    let copy = RaftSnapshotStateImage::clone(image);
     let counts = snapshot_probe::counts();
     assert_eq!(
         counts.image_clones, 1,
@@ -701,7 +689,7 @@ fn a_cloned_state_image_equals_its_source() {
         image.payload_bytes() as u64,
         "the clone must charge the whole payload"
     );
-    assert_eq!(&copy, image, "a clone must equal its source, field for field");
+    assert_eq!(&copy, &**image, "a clone must equal its source, field for field");
 }
 
 /// An INDEPENDENT total, minus the rows this file attributes -- and the residual asserted ACROSS
@@ -964,19 +952,11 @@ fn a_node_revived_while_the_engines_build_is_still_installed_into() {
         counts.slab_install_bytes_under_guard,
         counts.slab_install_bytes
     );
-    // The same for the image copy the extra install needs: one was made off the guard for the two
-    // nodes that were alive, and the third install's copy has to be made under it.
+    // The extra install shares the image too, so nothing is copied under the guard for it.
     assert_eq!(
-        counts.image_clones, 2,
-        "three installs must cost two copies of the image: {} copies",
+        counts.image_clones, 0,
+        "three installs must share one image: {} copies",
         counts.image_clones
-    );
-    assert!(
-        counts.image_clone_bytes_under_guard > 0
-            && counts.image_clone_bytes_under_guard * 2 == counts.image_clone_bytes,
-        "exactly one of the two image copies must be made under the guard: {} of {} bytes",
-        counts.image_clone_bytes_under_guard,
-        counts.image_clone_bytes
     );
 
     // And the revived node genuinely SERVES from what it was given -- the counters above are all
@@ -1183,6 +1163,21 @@ fn a_deployed_leader_that_applied_past_its_image_trims_its_log_and_reopens_whole
         1,
         "the log must keep only what was written after the image"
     );
+    // A write after the trim builds a record that names the installed image. It must not copy it:
+    // the image is the whole shard, and a copy per write made a large shard write a few times a
+    // second.
+    snapshot_probe::reset();
+    cluster
+        .propose(Command::StringSet {
+            key: "after-the-trim".to_string(),
+            value: vec![b'a'; 16],
+        })
+        .expect("propose must succeed");
+    assert_eq!(
+        snapshot_probe::counts().image_clones,
+        0,
+        "a write copied the installed image"
+    );
     drop(cluster);
 
     let reopened = RaftCluster::restore_single_shard_from_wal(dir.path(), 1, [1, 2, 3], config.clone())
@@ -1359,22 +1354,11 @@ fn a_deployed_follower_compacts_without_rebuilding_under_the_guard() {
         counts.slab_install_bytes_under_guard, counts.slab_install_bytes
     );
 
-    // WHAT IS LEFT, named with its number rather than left as a silent non-zero. A node that keeps
-    // a WAL persists its record under this same guard, and building that record copies every
-    // node's installed image: 3 copies and 225,705 bytes here, on a 400-record follower. That is a
-    // different mechanism from the install -- the record has to describe the state as PUBLISHED,
-    // so unlike the engine and the image copy it cannot simply be made before the publish -- and
-    // it is not touched here. Asserted so that it is measured rather than assumed, and so that it
-    // reads as a failure if it grows.
+    // The WAL record built under this guard names each node's installed image by reference.
     assert_eq!(
-        counts.image_clones, 3,
-        "the WAL record build copies one image per node: {} copies, {} bytes, all under the guard",
+        counts.image_clones, 0,
+        "building the WAL record must copy no image: {} copies, {} bytes",
         counts.image_clones, counts.image_clone_bytes
-    );
-    assert_eq!(
-        counts.image_clone_bytes_under_guard, counts.image_clone_bytes,
-        "every one of those copies is under the guard: {} of {} bytes",
-        counts.image_clone_bytes_under_guard, counts.image_clone_bytes
     );
 
     // The snapshot the follower installed into itself, read back. The term is filled AFTER the

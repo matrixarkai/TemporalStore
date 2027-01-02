@@ -147,7 +147,7 @@ pub struct RaftSnapshot {
     /// is empty. Absent (default) on the classic entry-carrying snapshot, so older peers and the
     /// gate-off path deserialize unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_image: Option<RaftSnapshotStateImage>,
+    pub state_image: Option<SharedStateImage>,
     /// True when the image lives in its own file beside the log rather than inside the record.
     /// A record is written per persist and the image is large; embedding it re-serialized the
     /// whole image into every record that followed.
@@ -232,6 +232,62 @@ impl Clone for RaftSnapshotStateImage {
             routing_range: self.routing_range,
             log_tail: self.log_tail.clone(),
         }
+    }
+}
+
+/// The image a held snapshot carries, shared rather than copied.
+///
+/// A node keeps its installed snapshot for as long as the log is trimmed past it, and every write
+/// record and every replication round takes a copy of that snapshot. The image is the whole shard,
+/// so the snapshot holds a reference to it and copying the snapshot copies the reference. Writing
+/// through it (`DerefMut`) gives the writer its own copy first.
+#[derive(Debug, Clone)]
+pub struct SharedStateImage(Arc<RaftSnapshotStateImage>);
+
+impl SharedStateImage {
+    /// The image by value, for a message that owns it. Copies only while it is still shared.
+    pub fn into_image(self) -> RaftSnapshotStateImage {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<RaftSnapshotStateImage> for SharedStateImage {
+    fn from(image: RaftSnapshotStateImage) -> Self {
+        Self(Arc::new(image))
+    }
+}
+
+impl std::ops::Deref for SharedStateImage {
+    type Target = RaftSnapshotStateImage;
+
+    fn deref(&self) -> &RaftSnapshotStateImage {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedStateImage {
+    fn deref_mut(&mut self) -> &mut RaftSnapshotStateImage {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl PartialEq for SharedStateImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for SharedStateImage {}
+
+impl Serialize for SharedStateImage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedStateImage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RaftSnapshotStateImage::deserialize(deserializer).map(Into::into)
     }
 }
 
