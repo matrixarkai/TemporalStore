@@ -35,9 +35,13 @@ def move(source, target, namespaces, servers=(), stop_after=None):
     if held & namespaces:
         if not namespaces <= held:
             raise RuntimeError(f"the source does not hold {', '.join(sorted(namespaces - held))}")
-        others = namespaces_of(target) - namespaces
-        if others:
-            raise RuntimeError(f"the target is not empty: it holds {', '.join(sorted(others))}")
+        there = namespaces_of(target)
+        if there - namespaces:
+            raise RuntimeError(f"the target is not empty: it holds {', '.join(sorted(there - namespaces))}")
+        # Installing replaces everything the target has. Data nodes with no namespace there are
+        # ones of its own, not left by an earlier run of this move.
+        if not there and accepted(target, "/servers", None)["servers"]:
+            raise RuntimeError("the target is not empty: data nodes are registered with it")
         accepted(source, "/meta/mute", {})
         if stop_after == "mute":
             return
