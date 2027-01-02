@@ -118,6 +118,13 @@ class LoadTests(product.MetaserverProductTests):
                 self.assertTrue(snapshot and snapshot["status"]["ok"], "no backup")
                 print(f"load {nodes} nodes {shards} shards: leader memory {memory(leader)} MB, backup "
                       f"{len(str(snapshot['snapshot'])) // 1024} KB in {elapsed:.0f} ms", flush=True)
+                # A restore is the whole of the metadata in one log entry.
+                elapsed, restored = send("/meta/snapshot", snapshot["snapshot"])
+                self.assertTrue(restored and restored["status"]["ok"], f"restore: {restored}")
+                print(f"load {nodes} nodes {shards} shards: restore in {elapsed:.0f} ms", flush=True)
+                until("changes after the restore", lambda: (call(self.leader(METAS, token) or leader, "/servers/register",
+                                                           {"server_addr": address(0), "node_id": 1}, token) or {})
+                      .get("status", {}).get("ok"), 60)
                 for label, p99 in figures.items():
                     self.assertLess(p99, 2000, f"{label} p99 at {shards} shards")
         except AssertionError as error:
