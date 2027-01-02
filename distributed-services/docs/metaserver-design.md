@@ -318,7 +318,7 @@ becomes many partitions placed by `root` with the same rules. `root` never split
 
 #### Splitting a partition while it is in use
 
-A proposal; none of it is built.
+Built for stored documents only, driven by `split_documents.py`; the map is a document in the first group, not a separate `root`. The rest, which covers tables and shards, is a proposal.
 
 **What is recorded.** `root` holds the partition map: for each partition, a range of keys, the
 addresses of its three copies, an **epoch** and a state, `serving` or `sealed`. A key is the
@@ -371,7 +371,7 @@ small interface: append, read committed, snapshot, change members.
 
 ## Plan
 
-Each step ships alone. Built so far: 0, 1 and 3; of step 2, graphs stored in the metaserver and the even rebalancer, not partitions; a first version of step 4. Each is an open pull request.
+Each step ships alone. Built so far, each as an open pull request: 0, 1 and 3; of step 2, graphs stored in the metaserver, the even rebalancer, and partitions for stored documents but not for tables or shards; a first version of step 4, with its own chunk node and not MatrixObject.
 
 | Step | Work | Done when |
 |---|---|---|
